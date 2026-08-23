@@ -155,8 +155,17 @@ export function ComparePage() {
             </div>
           )}
 
-          <div className="grid h-full lg:grid-cols-2 lg:divide-x lg:divide-border">
-            <div className={cn("lg:block", mobileTab === "graphrag" ? "block" : "hidden")}>
+          <div className="grid h-full min-h-0 lg:grid-cols-2 lg:divide-x lg:divide-border">
+            {/* min-h-0: a grid item's default min-height is `auto`, which
+                means it won't shrink below its content's natural height -
+                so Panel's own h-full+overflow-y-auto never actually
+                engaged, the box just grew past the outer lg:overflow-hidden
+                instead of scrolling internally. Live finding 2026-08-22:
+                this cut off GraphRAG's answer with no visible scrollbar,
+                and made Vanilla RAG's answer (genuinely present, see
+                llm_client.py's empty-content fix) look "missing" - it was
+                just sitting below the unreachable fold under its sources. */}
+            <div className={cn("min-h-0 lg:block", mobileTab === "graphrag" ? "block" : "hidden")}>
               <Panel
                 title="GraphRAG"
                 icon={Network}
@@ -178,7 +187,7 @@ export function ComparePage() {
                       sourceCount={result.graphrag.citations.length}
                     />
                     {result.graphrag.retrieved_subgraph.nodes.length > 0 && (
-                      <div className="mb-3 h-40 overflow-hidden rounded-lg border border-border">
+                      <div className="mb-3 h-80 overflow-hidden rounded-lg border border-border">
                         <GraphCanvas
                           nodes={result.graphrag.retrieved_subgraph.nodes}
                           edges={result.graphrag.retrieved_subgraph.edges}
@@ -191,7 +200,7 @@ export function ComparePage() {
               </Panel>
             </div>
 
-            <div className={cn("lg:block", mobileTab === "vanilla" ? "block" : "hidden")}>
+            <div className={cn("min-h-0 lg:block", mobileTab === "vanilla" ? "block" : "hidden")}>
               <Panel
                 title="Vanilla RAG"
                 icon={GitCompare}

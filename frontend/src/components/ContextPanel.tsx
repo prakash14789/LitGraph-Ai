@@ -85,7 +85,7 @@ export function ContextPanel({
         "fixed inset-x-0 bottom-0 max-h-[50vh] rounded-t-lg border-t shadow-lg",
         collapsed ? "translate-y-[calc(100%-2.75rem)]" : "translate-y-0",
         "lg:static lg:inset-auto lg:h-full lg:max-h-none lg:translate-y-0 lg:rounded-none lg:border-l lg:border-t-0 lg:shadow-none",
-        collapsed ? "lg:w-11" : "lg:w-72"
+        collapsed ? "lg:w-11" : "lg:w-[28rem]"
       )}
     >
       <button
@@ -156,12 +156,12 @@ export function ContextPanel({
               )}
             </div>
             {nodes.length === 0 ? (
-              <div className="flex h-48 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border text-muted-foreground">
+              <div className="flex h-96 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border text-muted-foreground">
                 <Network className="h-6 w-6" />
                 <p className="text-xs">Ask a question to see its subgraph.</p>
               </div>
             ) : (
-              <div className="h-48 overflow-hidden rounded-lg border border-border">
+              <div className="h-96 overflow-hidden rounded-lg border border-border">
                 <GraphCanvas
                   nodes={nodes}
                   edges={edges}
