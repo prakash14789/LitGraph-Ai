@@ -75,6 +75,31 @@ export interface CompareQueryResponse {
 // Mirrors src/models/query_log.py's CompareVerdict (COMPARE-002).
 export type CompareVerdict = "vanilla" | "graphrag" | "tie_good" | "tie_bad";
 
+// Mirrors src/api/schemas/query.py's CompareHistoryItem — a past
+// /query/compare call, full fidelity (not just answer text) since
+// query_log now stores the complete response payloads.
+export interface CompareHistoryItem {
+  query_log_id: string;
+  query_text: string;
+  created_at: string;
+  compare_verdict: CompareVerdict | null;
+  total_latency_ms: number;
+  graphrag: QueryResponse | null;
+  vanilla: VanillaQueryResponse | null;
+}
+
+// Mirrors src/api/schemas/chat.py's ChatResponse — the server-side mirror
+// of chatStore.ts's own Chat (that TS interface stays the UI's real shape;
+// this is what the backend actually stores/returns for it).
+export interface ChatRecord {
+  id: string;
+  collection_id: string | null;
+  title: string;
+  messages: Record<string, unknown>[];
+  created_at: string;
+  updated_at: string;
+}
+
 export type IngestionStatus = "pending" | "processing" | "completed" | "failed";
 
 // Mirrors src/api/schemas/papers.py's PaperListItem exactly.

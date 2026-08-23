@@ -2,6 +2,7 @@
 RETRIEVAL-005)."""
 
 import uuid
+from datetime import datetime
 
 from pydantic import BaseModel
 
@@ -104,6 +105,21 @@ class CompareQueryResponse(BaseModel):
     query_log_id: str  # COMPARE-002 — id of the query_log row this comparison was
     # persisted to, so the frontend can attach a vote to it via POST
     # /query/compare/{query_log_id}/vote
+
+
+class CompareHistoryItem(BaseModel):
+    """One past /query/compare call, reconstructed from its query_log row's
+    full graphrag_response/vanilla_response JSONB (not just the answer
+    text), so reopening it from history looks exactly like it did live —
+    citations, subgraph, sources included."""
+
+    query_log_id: str
+    query_text: str
+    created_at: datetime
+    compare_verdict: CompareVerdict | None
+    total_latency_ms: int
+    graphrag: QueryResponse | None
+    vanilla: VanillaQueryResponse | None
 
 
 class CompareVoteRequest(BaseModel):

@@ -33,6 +33,7 @@ from src.api.dependencies import get_db
 from src.api.rate_limit import limiter
 from src.api.schemas.query import (
     Citation,
+    CompareHistoryItem,
     CompareQueryRequest,
     CompareQueryResponse,
     CompareVoteRequest,
@@ -107,6 +108,11 @@ async def query_compare(
         query_text=body.query,
         graphrag_answer=graphrag_result.answer,
         vanilla_answer=vanilla_result.answer,
+        # Full payloads (citations/subgraph/sources/stats), not just the
+        # answer text - lets /query/compare/history reopen a past
+        # comparison faithfully instead of showing bare text.
+        graphrag_response=graphrag_result.model_dump(mode="json"),
+        vanilla_response=vanilla_result.model_dump(mode="json"),
         latency_ms=total_latency_ms,
     )
     db.add(log)
@@ -132,6 +138,47 @@ async def vote_compare(
     if log is None:
         raise HTTPException(status_code=404, detail="query_log not found")
     log.compare_verdict = request.verdict
+
+
+@router.get("/query/compare/history", response_model=list[CompareHistoryItem])
+async def query_compare_history(db: AsyncSession = Depends(get_db)) -> list[CompareHistoryItem]:
+    """Real compare rows only - filtered on both answer columns being set,
+    same distinction _build_citations' own docstring era established:
+    plain /query and /query/vanilla now write their own query_log rows too
+    (this session's earlier fix), and those only ever populate one of the
+    two answer columns, never both."""
+    result = await db.execute(
+        select(QueryLog)
+        .where(QueryLog.graphrag_answer.is_not(None), QueryLog.vanilla_answer.is_not(None))
+        .order_by(QueryLog.created_at.desc())
+        .limit(50)
+    )
+    items = []
+    for log in result.scalars().all():
+        items.append(
+            CompareHistoryItem(
+                query_log_id=str(log.id),
+                query_text=log.query_text,
+                created_at=log.created_at,
+                compare_verdict=log.compare_verdict,
+                total_latency_ms=log.latency_ms or 0,
+                graphrag=QueryResponse(**log.graphrag_response) if log.graphrag_response else None,
+                vanilla=VanillaQueryResponse(**log.vanilla_response)
+                if log.vanilla_response
+                else None,
+            )
+        )
+    return items
+
+
+@router.delete("/query/compare/history/{query_log_id}", status_code=204)
+async def delete_compare_history(
+    query_log_id: uuid.UUID, db: AsyncSession = Depends(get_db)
+) -> None:
+    log = await query_log_repository.get_by_id(db, query_log_id)
+    if log is None:
+        raise HTTPException(status_code=404, detail="query_log not found")
+    await db.delete(log)
 
 
 @router.post("/query", response_model=QueryResponse)

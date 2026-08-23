@@ -33,6 +33,13 @@ class QueryLog(Base):
     query_text: Mapped[str] = mapped_column(Text, nullable=False)
     graphrag_answer: Mapped[str | None] = mapped_column(Text)
     vanilla_answer: Mapped[str | None] = mapped_column(Text)
+    # Full QueryResponse/VanillaQueryResponse payloads (citations, subgraph,
+    # sources, stats - everything, not just the answer text), populated only
+    # by query_compare - lets Compare history reopen a past result faithfully
+    # instead of showing answer text alone. Null on the plain /query and
+    # /query/vanilla rows, unaffected by this.
+    graphrag_response: Mapped[dict | None] = mapped_column(JSONB)
+    vanilla_response: Mapped[dict | None] = mapped_column(JSONB)
     retrieved_nodes: Mapped[dict | list | None] = mapped_column(JSONB)  # node IDs used in answer
     user_feedback: Mapped[UserFeedback] = mapped_column(
         Enum(UserFeedback, name="user_feedback", values_callable=lambda e: [m.value for m in e]),

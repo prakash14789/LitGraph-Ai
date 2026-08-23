@@ -53,6 +53,24 @@ interface ChatState {
 let idCounter = 0;
 const nextId = (prefix: string) => `${prefix}-${Date.now()}-${++idCounter}`;
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Fire-and-forget mirror to Postgres (src/models/chat.py's docstring has
+// the full design: localStorage stays the UI's read source, this is a
+// write-through backup so history survives a cleared browser and "delete"
+// frees real server storage). Best-effort - local state is already updated
+// regardless of whether this succeeds, so a sync hiccup never blocks or
+// rolls back the UI. Skipped for chats with an old-format id (this
+// session's earlier v0->v1 migration kept those as-is rather than forcing
+// them to UUIDs) - only chats created after this feature get mirrored.
+function syncChatToServer(chat: Chat) {
+  if (!UUID_RE.test(chat.id)) return;
+  const collectionId = chat.folderKey === ALL_PAPERS_KEY ? null : chat.folderKey;
+  void litgraphApi.upsertChat(chat.id, chat.title, chat.messages, collectionId).catch(() => {
+    // Best-effort - see comment above.
+  });
+}
+
 // Most-recently-updated chat in a folder, or null if it has none — shared by
 // setCollectionId (switch folder -> resume its last chat) and the old
 // migration path (pick what was active before the upgrade).
@@ -120,6 +138,8 @@ export const useChatStore = create<ChatState>()(
               isLoading: false,
             };
           });
+          const synced = get().chats[chatId];
+          if (synced) syncChatToServer(synced);
         } catch (err) {
           set({
             isLoading: false,
@@ -146,7 +166,10 @@ export const useChatStore = create<ChatState>()(
           // message is what actually creates one.
           let chatId = get().activeChatId;
           if (!chatId || !get().chats[chatId]) {
-            chatId = nextId("chat");
+            // Real UUID (not nextId's chat-<ts>-<n> scheme) so this chat
+            // can be mirrored to Postgres via chats.id, a UUID column —
+            // see syncChatToServer.
+            chatId = crypto.randomUUID();
             const now = Date.now();
             set((s) => ({
               chats: {
@@ -185,14 +208,21 @@ export const useChatStore = create<ChatState>()(
 
         selectChat: (id: string) => set({ activeChatId: id, error: null }),
 
-        deleteChat: (id: string) =>
+        deleteChat: (id: string) => {
+          // Local removal happens regardless of the server call's outcome
+          // — losing local responsiveness over a sync hiccup would be
+          // worse than a rare orphaned Postgres row.
+          if (UUID_RE.test(id)) {
+            void litgraphApi.deleteChat(id).catch(() => {});
+          }
           set((s) => {
             const { [id]: _removed, ...rest } = s.chats;
             return {
               chats: rest,
               activeChatId: s.activeChatId === id ? null : s.activeChatId,
             };
-          }),
+          });
+        },
       };
     },
     {

@@ -11,7 +11,13 @@ from src.config import settings
 from src.models import Base  # noqa: F401 — imports every model, populates Base.metadata
 
 config = context.config
-config.set_main_option("sqlalchemy.url", settings.database_url)
+# %% escape, not the raw URL: configparser's default interpolation treats a
+# literal `%` in a value as the start of an interpolation sequence and
+# rejects it outright on set() - this DB's password happens to contain a
+# URL-encoded `%40` (@). `%%` round-trips back to a literal `%` on the later
+# get_main_option()/get_section() reads below, so the actual connection
+# string used to connect is unaffected - this only unblocks storing it.
+config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

@@ -1,7 +1,9 @@
 import axios from "axios";
 
 import type {
+  ChatRecord,
   Collection,
+  CompareHistoryItem,
   CompareQueryResponse,
   CompareVerdict,
   EntityDetailResponse,
@@ -63,6 +65,20 @@ export const litgraphApi = {
     api.post<CompareQueryResponse>("/query/compare", { query }),
   voteCompare: (queryLogId: string, verdict: CompareVerdict) =>
     api.post(`/query/compare/${queryLogId}/vote`, { verdict }),
+  getCompareHistory: () => api.get<CompareHistoryItem[]>("/query/compare/history"),
+  deleteCompareHistory: (queryLogId: string) =>
+    api.delete(`/query/compare/history/${queryLogId}`),
+
+  // Chats — server-side mirror of chatStore.ts's own chats (localStorage
+  // stays the UI's read source; see src/models/chat.py's docstring for the
+  // full write-through-mirror design). listChats unused by the UI today
+  // (nothing reads history back from the server yet, by design) but kept
+  // for parity/future use, same as several other list endpoints here.
+  listChats: (collectionId?: string | null) =>
+    api.get<ChatRecord[]>("/chats", { params: collectionId ? { collection_id: collectionId } : {} }),
+  upsertChat: (id: string, title: string, messages: unknown[], collectionId: string | null) =>
+    api.put<ChatRecord>(`/chats/${id}`, { title, messages, collection_id: collectionId }),
+  deleteChat: (id: string) => api.delete(`/chats/${id}`),
 
   // Ingest
   uploadPapers: (files: File[], collectionId?: string | null) => {
