@@ -326,7 +326,25 @@ def complete(
         # documented switch to turn that off — needed for every terse
         # structured-output use case here (JSON extraction, YES/NO
         # verification, judge scores), not just one call site.
-        extra = {"reasoning_effort": "none"} if effective_model.startswith("qwen/") else {}
+        # Live finding 2026-08-22: nvidia/nemotron-3-ultra-550b-a55b:free
+        # (openrouter's fallback model, reached once Groq+Gemini were both
+        # exhausted) reasons by default with NO separate reasoning field to
+        # strip - the chain-of-thought narration ("The user asks to
+        # compare... Let me extract...") lands directly in message.content,
+        # contradicting this file's own older comment that assumed
+        # OpenRouter reasoning was opt-in/off-by-default for this model.
+        # extra_body's `reasoning.enabled: false` is OpenRouter's actual
+        # unified switch (a different field than Groq's `reasoning_effort`
+        # string above - two providers, two APIs, both disabling the same
+        # thing). Applied to every openrouter call, not just nemotron by
+        # name, since any model reached via this fallback hop is equally
+        # unverified for reasoning-by-default behavior.
+        if effective_model.startswith("qwen/"):
+            extra = {"reasoning_effort": "none"}
+        elif ring.provider() == "openrouter":
+            extra = {"extra_body": {"reasoning": {"enabled": False}}}
+        else:
+            extra = {}
         # Live finding: Groq's free tier caps openai/gpt-oss-120b at 8000
         # tokens/minute, and that check counts the *requested* max_tokens
         # budget, not actual usage — confirmed live, a one-word prompt with
@@ -403,6 +421,25 @@ def complete(
                 backoff_attempt += 1
                 if backoff_attempt >= _MAX_ATTEMPTS:
                     raise RuntimeError("LLM call returned an empty message")
+                backoff = 2**backoff_attempt
+                logger.warning("llm.retry", attempt=backoff_attempt, backoff_seconds=backoff)
+                time.sleep(backoff)
+                continue
+            finish_reason = response.choices[0].finish_reason
+            if finish_reason == "length":
+                # Live finding 2026-08-22: a reasoning model that burns its
+                # whole max_tokens budget on chain-of-thought narration
+                # before reaching a real answer hits this exact signal -
+                # content is non-empty (so the check above doesn't catch
+                # it) but is a mid-sentence cut-off, not a finished answer.
+                # Same treatment as empty content: never return truncated
+                # output silently, advance/retry instead of trusting it.
+                logger.warning("llm.truncated", provider=ring.provider(), model=effective_model)
+                if ring.advance():
+                    continue
+                backoff_attempt += 1
+                if backoff_attempt >= _MAX_ATTEMPTS:
+                    raise RuntimeError("LLM call was truncated (finish_reason=length)")
                 backoff = 2**backoff_attempt
                 logger.warning("llm.retry", attempt=backoff_attempt, backoff_seconds=backoff)
                 time.sleep(backoff)

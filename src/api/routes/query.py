@@ -87,7 +87,14 @@ async def query_compare(
                 ),
                 graphrag_db,
             ),
-            query_vanilla(
+            # _query_vanilla_impl, not query_vanilla directly (2026-08-22
+            # live finding, same pattern as _query_graphrag_impl below):
+            # query_vanilla the route function now also writes its own
+            # single-pipeline QueryLog row - calling it here would give
+            # every compare query two rows (one combined, one vanilla-only
+            # duplicate) instead of the one combined row this function
+            # already writes further down.
+            _query_vanilla_impl(
                 VanillaQueryRequest(
                     query=body.query,
                     top_k=body.vanilla_top_k,
@@ -186,7 +193,21 @@ async def delete_compare_history(
 async def query_graphrag(
     request: Request, body: QueryRequest, db: AsyncSession = Depends(get_db)
 ) -> QueryResponse:
-    return await _query_graphrag_impl(body, db)
+    result = await _query_graphrag_impl(body, db)
+    # Live finding 2026-08-22: only /query/compare ever wrote a query_log
+    # row (its own combined graphrag+vanilla one) - every real Chat-page
+    # question through this plain /query endpoint left zero record in
+    # Postgres. get_db's own commit-on-success covers this add, no
+    # explicit flush/commit needed (nothing here reads log.id back).
+    db.add(
+        QueryLog(
+            query_text=body.query,
+            graphrag_answer=result.answer,
+            retrieved_nodes=[n.id for n in result.retrieved_subgraph.nodes],
+            latency_ms=result.retrieval_stats.latency_ms,
+        )
+    )
+    return result
 
 
 async def _query_graphrag_impl(body: QueryRequest, db: AsyncSession) -> QueryResponse:
@@ -295,6 +316,26 @@ async def _build_citations(
 async def query_vanilla(
     request: VanillaQueryRequest, db: AsyncSession = Depends(get_db)
 ) -> VanillaQueryResponse:
+    result = await _query_vanilla_impl(request, db)
+    # Same live finding as query_graphrag's own log write above - a
+    # standalone vanilla query previously left zero Postgres record.
+    db.add(
+        QueryLog(
+            query_text=request.query,
+            vanilla_answer=result.answer,
+            latency_ms=result.latency_ms,
+        )
+    )
+    return result
+
+
+async def _query_vanilla_impl(
+    request: VanillaQueryRequest, db: AsyncSession
+) -> VanillaQueryResponse:
+    """Split out from the route above, same reasoning as
+    _query_graphrag_impl: query_compare calls this directly so its own
+    combined-row log write isn't duplicated by this function's route
+    wrapper also writing a vanilla-only row."""
     start = time.monotonic()
 
     collection_id = str(request.collection_id) if request.collection_id else None

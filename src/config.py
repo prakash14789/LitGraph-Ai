@@ -152,7 +152,14 @@ class Settings(BaseSettings):
     extraction_max_tokens: int = 4096
     extraction_temperature: float = 0.1
     generation_model: str = "gemini-flash-latest"
-    generation_max_tokens: int = 2048
+    # 2048 -> 4096 (2026-08-22 live finding): a reasoning-model fallback hop
+    # (openrouter's nemotron) burned the entire old budget on chain-of-
+    # thought narration and got cut off mid-sentence, completion_tokens
+    # landing exactly on the cap - see llm_client.py's reasoning-disable +
+    # finish_reason=="length" retry for the other half of this fix. More
+    # headroom here reduces how often a real, non-reasoning answer that's
+    # just genuinely long trips that same retry path unnecessarily.
+    generation_max_tokens: int = 4096
     generation_temperature: float = 0.3
     llm_rate_limit_rpm: int = 15  # Gemini free tier default (Flash: 15 RPM)
     # POLISH-006: below this, the self-audit warns the answer may not be
