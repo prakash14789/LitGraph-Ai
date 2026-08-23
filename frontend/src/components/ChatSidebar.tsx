@@ -1,10 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FolderPlus, Info, Layers, MessageSquarePlus, Sparkles } from "lucide-react";
+import { FolderPlus, Info, Layers, MessageSquarePlus, Sparkles, Trash2 } from "lucide-react";
 
 import { folderColor } from "@/lib/folderColor";
 import { cn } from "@/lib/utils";
 import { litgraphApi } from "@/services/api";
-import { useChatStore } from "@/store/chatStore";
+import { threadKey, useChatsInFolder, useChatStore } from "@/store/chatStore";
 
 // "Folder-wise chat": a folder here IS a Collection (POLISH-005's existing
 // backend concept — organizational grouping + POLISH-005b's retrieval
@@ -14,7 +14,8 @@ import { useChatStore } from "@/store/chatStore";
 // duplicating it here would just be two places to keep in sync.
 export function ChatSidebar() {
   const queryClient = useQueryClient();
-  const { collectionId, setCollectionId, newChat } = useChatStore();
+  const { collectionId, setCollectionId, newChat, activeChatId, selectChat, deleteChat } = useChatStore();
+  const chatsInFolder = useChatsInFolder(threadKey(collectionId));
 
   const collectionsQuery = useQuery({
     queryKey: ["collections"],
@@ -73,7 +74,7 @@ export function ChatSidebar() {
         </button>
       </div>
 
-      <div className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-3">
+      <div className="max-h-40 space-y-0.5 overflow-y-auto px-2 pb-2">
         <FolderRow
           label="All papers"
           active={collectionId === null}
@@ -92,6 +93,28 @@ export function ChatSidebar() {
         {collections.length === 0 && (
           <p className="px-2 py-3 text-xs text-muted-foreground">
             No folders yet — create one to scope chat/graph to just those papers.
+          </p>
+        )}
+      </div>
+
+      <div className="px-3 pb-1.5 pt-3">
+        <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Chats</span>
+      </div>
+      <div className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-3">
+        {chatsInFolder.map((chat) => (
+          <ChatRow
+            key={chat.id}
+            label={chat.title}
+            active={chat.id === activeChatId}
+            onClick={() => selectChat(chat.id)}
+            onDelete={() => {
+              if (window.confirm(`Delete "${chat.title}"?`)) deleteChat(chat.id);
+            }}
+          />
+        ))}
+        {chatsInFolder.length === 0 && (
+          <p className="px-2 py-3 text-xs text-muted-foreground">
+            No chats yet in this folder — ask something to start one.
           </p>
         )}
       </div>
@@ -140,5 +163,39 @@ function FolderRow({
         </span>
       )}
     </button>
+  );
+}
+
+function ChatRow({
+  label,
+  active,
+  onClick,
+  onDelete,
+}: {
+  label: string;
+  active: boolean;
+  onClick: () => void;
+  onDelete: () => void;
+}) {
+  return (
+    <div
+      className={cn(
+        "group flex w-full items-center gap-1 rounded-md border-l-2 pl-2.5 pr-1 text-left text-sm transition-colors",
+        active
+          ? "border-l-2 border-primary bg-primary/10 font-medium text-foreground"
+          : "border-transparent text-foreground/80 hover:bg-accent"
+      )}
+    >
+      <button onClick={onClick} className="min-w-0 flex-1 truncate py-1.5 text-left">
+        {label}
+      </button>
+      <button
+        onClick={onDelete}
+        aria-label={`Delete chat "${label}"`}
+        className="shrink-0 rounded p-1 opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
+    </div>
   );
 }

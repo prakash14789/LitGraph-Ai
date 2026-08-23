@@ -15,15 +15,29 @@ export interface ChatMessage {
   warning?: string | null; // POLISH-006 — faithfulness self-audit warning, if any
 }
 
-// "Folder-wise chat": each collection (folder) keeps its own conversation
-// thread, keyed by collection id — switching folders switches which thread
-// is on screen, it doesn't wipe either one. "__all__" is the thread for no
-// folder selected (the original global-corpus behavior's own history).
+export interface Chat {
+  id: string;
+  folderKey: string; // threadKey(collectionId) at creation time — which folder this chat belongs to
+  title: string; // derived from the first user message, truncated
+  messages: ChatMessage[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+// "Folder-wise chat": a folder (Collection) is a retrieval-scope grouping,
+// not a single thread — it can now hold multiple named, deletable chats.
+// "__all__" is the folder key for no folder selected (the original
+// global-corpus behavior).
 const ALL_PAPERS_KEY = "__all__";
-const threadKey = (collectionId: string | null) => collectionId ?? ALL_PAPERS_KEY;
+export const threadKey = (collectionId: string | null) => collectionId ?? ALL_PAPERS_KEY;
+
+const TITLE_MAX_LEN = 48;
+const deriveTitle = (text: string) =>
+  text.length > TITLE_MAX_LEN ? `${text.slice(0, TITLE_MAX_LEN).trimEnd()}…` : text;
 
 interface ChatState {
-  messagesByCollection: Record<string, ChatMessage[]>;
+  chats: Record<string, Chat>;
+  activeChatId: string | null;
   isLoading: boolean;
   error: string | null;
   lastQuery: string | null;
@@ -31,54 +45,81 @@ interface ChatState {
   send: (query: string) => void;
   retry: () => void;
   setCollectionId: (id: string | null) => void;
-  newChat: () => void; // clears only the active folder's thread, not every folder's
+  newChat: () => void; // shows the empty state; the next send() lazily creates the real chat
+  selectChat: (id: string) => void;
+  deleteChat: (id: string) => void;
 }
 
 let idCounter = 0;
-const nextId = () => `msg-${Date.now()}-${++idCounter}`;
+const nextId = (prefix: string) => `${prefix}-${Date.now()}-${++idCounter}`;
 
-// Persisted (not session-only, unlike the pre-folder-chat version): a
-// folder's whole point is picking up where you left off, so localStorage
-// backs messagesByCollection via zustand's persist middleware. Everything
-// else (isLoading/error/lastQuery) stays transient — a stale "loading"
-// flag surviving a refresh would just wedge the UI.
+// Most-recently-updated chat in a folder, or null if it has none — shared by
+// setCollectionId (switch folder -> resume its last chat) and the old
+// migration path (pick what was active before the upgrade).
+function latestChatIn(chats: Record<string, Chat>, folderKey: string): string | null {
+  const candidates = Object.values(chats).filter((c) => c.folderKey === folderKey);
+  if (candidates.length === 0) return null;
+  return candidates.reduce((a, b) => (b.updatedAt > a.updatedAt ? b : a)).id;
+}
+
+// Persisted (not session-only): a folder's whole point is picking up where
+// you left off, so localStorage backs chats/activeChatId via zustand's
+// persist middleware. isLoading/error/lastQuery stay effectively transient
+// in practice (a stale "loading" flag surviving a refresh would wedge the
+// UI) — persisted incidentally since this store has no partialize, same as
+// before this change, not worth touching here.
 export const useChatStore = create<ChatState>()(
   persist(
     (set, get) => {
-      const runQuery = async (query: string, pushUserBubble: boolean) => {
-        const key = threadKey(get().collectionId);
-        set((s) => ({
-          messagesByCollection: pushUserBubble
-            ? {
-                ...s.messagesByCollection,
-                [key]: [...(s.messagesByCollection[key] ?? []), { id: nextId(), role: "user", content: query }],
-              }
-            : s.messagesByCollection,
-          isLoading: true,
-          error: null,
-          lastQuery: query,
-        }));
+      const runQuery = async (chatId: string, query: string, pushUserBubble: boolean) => {
+        set((s) => {
+          const chat = s.chats[chatId];
+          if (!chat) return s;
+          return {
+            chats: {
+              ...s.chats,
+              [chatId]: pushUserBubble
+                ? {
+                    ...chat,
+                    messages: [...chat.messages, { id: nextId("msg"), role: "user", content: query }],
+                    updatedAt: Date.now(),
+                  }
+                : chat,
+            },
+            isLoading: true,
+            error: null,
+            lastQuery: query,
+          };
+        });
 
         try {
           const { data } = await litgraphApi.query(query, get().collectionId);
-          set((s) => ({
-            messagesByCollection: {
-              ...s.messagesByCollection,
-              [key]: [
-                ...(s.messagesByCollection[key] ?? []),
-                {
-                  id: nextId(),
-                  role: "assistant",
-                  content: data.answer,
-                  citations: data.citations,
-                  retrievalStats: data.retrieval_stats,
-                  retrievedSubgraph: data.retrieved_subgraph,
-                  warning: data.warning,
+          set((s) => {
+            const chat = s.chats[chatId];
+            if (!chat) return { isLoading: false };
+            return {
+              chats: {
+                ...s.chats,
+                [chatId]: {
+                  ...chat,
+                  messages: [
+                    ...chat.messages,
+                    {
+                      id: nextId("msg"),
+                      role: "assistant",
+                      content: data.answer,
+                      citations: data.citations,
+                      retrievalStats: data.retrieval_stats,
+                      retrievedSubgraph: data.retrieved_subgraph,
+                      warning: data.warning,
+                    },
+                  ],
+                  updatedAt: Date.now(),
                 },
-              ],
-            },
-            isLoading: false,
-          }));
+              },
+              isLoading: false,
+            };
+          });
         } catch (err) {
           set({
             isLoading: false,
@@ -88,7 +129,8 @@ export const useChatStore = create<ChatState>()(
       };
 
       return {
-        messagesByCollection: {},
+        chats: {},
+        activeChatId: null,
         isLoading: false,
         error: null,
         lastQuery: null,
@@ -97,35 +139,117 @@ export const useChatStore = create<ChatState>()(
         send: (query: string) => {
           const trimmed = query.trim();
           if (!trimmed || get().isLoading) return;
-          void runQuery(trimmed, true);
+
+          // Lazy chat creation: newChat()/switching to an empty folder just
+          // clears activeChatId — no Chat object exists yet, so the sidebar
+          // never fills up with empty untitled entries. The first real
+          // message is what actually creates one.
+          let chatId = get().activeChatId;
+          if (!chatId || !get().chats[chatId]) {
+            chatId = nextId("chat");
+            const now = Date.now();
+            set((s) => ({
+              chats: {
+                ...s.chats,
+                [chatId as string]: {
+                  id: chatId as string,
+                  folderKey: threadKey(s.collectionId),
+                  title: deriveTitle(trimmed),
+                  messages: [],
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              activeChatId: chatId,
+            }));
+          }
+          void runQuery(chatId, trimmed, true);
         },
 
         retry: () => {
           const q = get().lastQuery;
-          if (q && !get().isLoading) void runQuery(q, false);
+          const chatId = get().activeChatId;
+          if (q && chatId && !get().isLoading) void runQuery(chatId, q, false);
         },
 
-        // No longer clears history on switch — that's the whole point of a
-        // folder having its own thread now. Just changes which thread (and
-        // which retrieval scope) is active.
-        setCollectionId: (id: string | null) => set({ collectionId: id, error: null }),
-
-        newChat: () => {
-          const key = threadKey(get().collectionId);
+        // Resumes the folder's most-recently-updated chat, or shows the
+        // empty state if it has none yet — doesn't wipe anything.
+        setCollectionId: (id: string | null) =>
           set((s) => ({
-            messagesByCollection: { ...s.messagesByCollection, [key]: [] },
+            collectionId: id,
+            activeChatId: latestChatIn(s.chats, threadKey(id)),
             error: null,
-          }));
-        },
+          })),
+
+        newChat: () => set({ activeChatId: null, error: null }),
+
+        selectChat: (id: string) => set({ activeChatId: id, error: null }),
+
+        deleteChat: (id: string) =>
+          set((s) => {
+            const { [id]: _removed, ...rest } = s.chats;
+            return {
+              chats: rest,
+              activeChatId: s.activeChatId === id ? null : s.activeChatId,
+            };
+          }),
       };
     },
-    { name: "litgraph-chat-threads" }
+    {
+      name: "litgraph-chat-threads",
+      version: 1,
+      // v0 -> v1: one ChatMessage[] per folder (messagesByCollection)
+      // becomes one Chat per folder in the new flat chats map, so existing
+      // history survives the upgrade instead of vanishing. activeChatId is
+      // set to whichever folder was selected before (collectionId was
+      // already persisted), so a returning user's screen looks the same as
+      // before the upgrade, just now reachable as a named chat-list entry.
+      migrate: (persisted: unknown, version: number) => {
+        if (version === 0 && persisted && typeof persisted === "object") {
+          const old = persisted as {
+            messagesByCollection?: Record<string, ChatMessage[]>;
+            collectionId?: string | null;
+          };
+          const chats: Record<string, Chat> = {};
+          const now = Date.now();
+          for (const [folderKey, messages] of Object.entries(old.messagesByCollection ?? {})) {
+            if (messages.length === 0) continue;
+            const firstUser = messages.find((m) => m.role === "user");
+            const id = nextId("chat");
+            chats[id] = {
+              id,
+              folderKey,
+              title: firstUser ? deriveTitle(firstUser.content) : "Previous chat",
+              messages,
+              createdAt: now,
+              updatedAt: now,
+            };
+          }
+          const collectionId = old.collectionId ?? null;
+          return {
+            ...old,
+            chats,
+            activeChatId: latestChatIn(chats, threadKey(collectionId)),
+            collectionId,
+          };
+        }
+        return persisted;
+      },
+    }
   )
 );
 
-// ChatPage reads this instead of reaching into messagesByCollection itself.
+// ChatPage reads this instead of reaching into chats itself.
 export function useActiveMessages(): ChatMessage[] {
-  const collectionId = useChatStore((s) => s.collectionId);
-  const messagesByCollection = useChatStore((s) => s.messagesByCollection);
-  return messagesByCollection[threadKey(collectionId)] ?? [];
+  const activeChatId = useChatStore((s) => s.activeChatId);
+  const chats = useChatStore((s) => s.chats);
+  return (activeChatId ? chats[activeChatId]?.messages : undefined) ?? [];
+}
+
+// ChatSidebar's chat list for the currently active folder, newest first.
+export function useChatsInFolder(folderKey: string): Chat[] {
+  const chats = useChatStore((s) => s.chats);
+  return Object.values(chats)
+    .filter((c) => c.folderKey === folderKey)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
 }
