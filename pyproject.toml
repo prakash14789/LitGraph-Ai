@@ -27,6 +27,9 @@ tiktoken = "^0.8"
 python-multipart = "^0.0.20"
 rapidfuzz = "^3.10"
 slowapi = "^0.1"
+langgraph = "^1.2.11"
+langgraph-checkpoint-postgres = "^3.1.2"
+psycopg = { extras = ["binary", "pool"], version = "^3.3.4" }
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.0"
