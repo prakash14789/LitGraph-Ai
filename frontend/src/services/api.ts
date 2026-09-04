@@ -23,11 +23,14 @@ import type {
 // localStorage).
 const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL || "http://localhost:8000/api/v1",
-  // 120s (was 60s) — live finding 2026-08-20: under real quota contention
-  // (gemini/groq exhausted, fallback chain lands on a slower provider) a
-  // query can genuinely take 100s+ server-side; 60s was cutting those off
-  // client-side before the backend ever got to respond, not a CORS/500.
-  timeout: 120000,
+  // 240s (was 120s, was 60s) — live finding 2026-08-25: watched a real
+  // /query/compare take 174s server-side (groq 413 x3 across all keys,
+  // then gemini 503 x2 with retry backoff, before openrouter finally
+  // answered) — past the 120s client timeout, so the browser showed
+  // "Comparison failed" while the backend was still working and finished
+  // into the void. Compare is more exposed than Chat since it runs two
+  // LLM pipelines concurrently, so either can trigger a bad failover chain.
+  timeout: 240000,
 });
 
 export interface UploadResult {
@@ -52,8 +55,7 @@ export interface JobStatus {
 export const litgraphApi = {
   // Query — collectionId (POLISH-005b) scopes both GraphRAG's retrieval and
   // vanilla RAG's chunk search to one collection; omit/undefined for the
-  // original global-corpus behavior. compareQuery doesn't take one yet —
-  // ComparePage.tsx wasn't in this pass's scope, left global on purpose.
+  // original global-corpus behavior.
   query: (query: string, collectionId?: string | null) =>
     api.post<QueryResponse>("/query", { query, collection_id: collectionId || undefined }),
   queryVanilla: (query: string, collectionId?: string | null) =>
@@ -61,8 +63,19 @@ export const litgraphApi = {
       query,
       collection_id: collectionId || undefined,
     }),
-  compareQuery: (query: string) =>
-    api.post<CompareQueryResponse>("/query/compare", { query }),
+  // compareQuery: live finding 2026-08-25 — the backend's /query/compare
+  // has always accepted collection_id (both pipelines thread it through,
+  // see query.py's query_compare), but this client never sent it, so
+  // Compare silently ran both systems against the full global corpus
+  // regardless of any collection scoping elsewhere in the app — confirmed
+  // live: a collection scoped to 3 papers returned correctly-scoped
+  // results via /query/vanilla directly, but ComparePage had no selector
+  // to pass collection_id from at all.
+  compareQuery: (query: string, collectionId?: string | null) =>
+    api.post<CompareQueryResponse>("/query/compare", {
+      query,
+      collection_id: collectionId || undefined,
+    }),
   voteCompare: (queryLogId: string, verdict: CompareVerdict) =>
     api.post(`/query/compare/${queryLogId}/vote`, { verdict }),
   getCompareHistory: () => api.get<CompareHistoryItem[]>("/query/compare/history"),

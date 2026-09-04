@@ -30,6 +30,17 @@ export function ComparePage() {
   const [result, setResult] = useState<CompareQueryResponse | null>(null);
   const [mobileTab, setMobileTab] = useState<"vanilla" | "graphrag">("graphrag");
   const [verdict, setVerdict] = useState<CompareVerdict | null>(null);
+  // Live finding 2026-08-25: this page never had a collection scope at all
+  // (POLISH-005b left it global on purpose, but the backend has accepted
+  // collection_id on /query/compare since RETRIEVAL-006) - both systems
+  // silently searched the full corpus regardless of any folder the user
+  // meant to compare within. Same plain <select> pattern GraphPage already
+  // uses, not a new component.
+  const [collectionId, setCollectionId] = useState<string | null>(null);
+  const collectionsQuery = useQuery({
+    queryKey: ["collections"],
+    queryFn: () => litgraphApi.getCollections().then((r) => r.data),
+  });
 
   // History — server-side (query_log, via the new /query/compare/history
   // endpoints), not localStorage: Compare never had a client-side history
@@ -50,7 +61,7 @@ export function ComparePage() {
     setError(null);
     setVerdict(null);
     try {
-      const { data } = await litgraphApi.compareQuery(q);
+      const { data } = await litgraphApi.compareQuery(q, collectionId);
       setResult(data);
       void queryClient.invalidateQueries({ queryKey: HISTORY_QUERY_KEY });
     } catch (err) {
@@ -109,6 +120,22 @@ export function ComparePage() {
       />
       <div className="flex h-full min-w-0 flex-1 flex-col">
         <div className="border-b border-border bg-card/40 p-4">
+          <div className="mx-auto mb-2 flex max-w-3xl justify-end">
+            <select
+              value={collectionId ?? ""}
+              onChange={(e) => setCollectionId(e.target.value || null)}
+              className="rounded-md border border-input bg-background px-2 py-1 text-xs"
+              aria-label="Scope comparison to a collection"
+              title="Runs both GraphRAG and vanilla RAG against only this collection's papers instead of the full corpus."
+            >
+              <option value="">All papers</option>
+              {(collectionsQuery.data ?? []).map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
           <div className="mx-auto flex max-w-3xl items-end gap-2 rounded-xl border border-border bg-card p-1.5 shadow-sm transition-shadow focus-within:shadow-md focus-within:ring-1 focus-within:ring-ring">
             <textarea
               value={query}

@@ -199,6 +199,23 @@ class _KeyRing:
             return True
         return False
 
+    def skip_provider(self) -> bool:
+        """Live finding 2026-08-25: a 413 "payload too large" is a per-
+        request size limit, not a per-key quota — every key on the same
+        provider/model rejects the same oversized request identically.
+        Confirmed live: a large GraphRAG-compare context 413'd on all 7
+        configured Groq keys in a row before advance() finally reached
+        Gemini — 7 guaranteed-identical round-trips wasted. Jumps straight
+        to the next provider instead of cycling the current one's keys."""
+        if self._provider_idx + 1 < len(self._chain):
+            self._provider_idx += 1
+            self._key_idx = 0
+            logger.warning(
+                "llm.provider_failover", provider=self.provider(), reason="payload_too_large"
+            )
+            return True
+        return False
+
 
 _key_ring = _KeyRing()
 
@@ -455,8 +472,15 @@ def complete(
             return content
         except (AuthenticationError, BadRequestError):
             raise
-        except (RateLimitError, InternalServerError, APIStatusError):
-            if ring.advance():
+        except (RateLimitError, InternalServerError, APIStatusError) as e:
+            # status_code 413 skips straight to the next provider (see
+            # _KeyRing.skip_provider's docstring) — every other status here
+            # (429 quota, 5xx overload, etc.) is genuinely per-key/transient,
+            # so those still walk keys first via advance().
+            skipped = (
+                ring.skip_provider() if getattr(e, "status_code", None) == 413 else ring.advance()
+            )
+            if skipped:
                 continue
             backoff_attempt += 1
             if backoff_attempt >= _MAX_ATTEMPTS:

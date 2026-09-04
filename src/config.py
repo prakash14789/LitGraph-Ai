@@ -190,6 +190,28 @@ class Settings(BaseSettings):
     hybrid_beta: float = 0.4
     hybrid_gamma: float = 0.2
     context_max_nodes: int = 20
+    # Live finding 2026-08-25: context_max_nodes is one shared budget across
+    # the whole ranked subgraph regardless of how many distinct papers it
+    # spans — a multi-paper comparison query needs each named paper's
+    # headline AND secondary claims to fit the same cut a single-paper
+    # question uses. hybrid_scorer scales the effective top_k by
+    # len(seeds.paper_ids) * this value (floor: context_max_nodes, cap: 3x)
+    # — graph-structural (how many papers retrieval actually touched), not
+    # a query-text "is this a comparison" guess, so it isn't overfit to
+    # any particular phrasing.
+    context_nodes_per_paper: int = 6
+    # Same underlying problem, ported to vanilla RAG's flat chunk retrieval
+    # (P0.1, 2026-08-25): vector_top_k is one shared budget across every
+    # paper a scoped query touches, same shape as context_max_nodes above.
+    # Sets the *size* of that budget (floor: vector_top_k, cap: 3x) —
+    # vanilla_rag/retriever.py then fills it via a genuine per-paper quota
+    # (one query per paper, round-robin merged), not just a bigger shared
+    # pool: live-measured that widening the pool alone doesn't fix uneven
+    # representation here the way it partially did for context_max_nodes,
+    # since vanilla has no graph-proximity signal to equalize competing
+    # papers — see retrieve()'s own docstring. Unscoped calls (paper_ids=
+    # None) keep the old flat vector_top_k / single global query unchanged.
+    chunks_per_paper: int = 6
 
     # Ingestion
     max_papers_per_upload: int = 50

@@ -164,7 +164,7 @@ def test_key_ring_builds_and_advances_across_providers():
         assert ring.model_override() is None  # primary provider uses the caller's own model
         assert ring.advance() is True  # gemini's only key exhausted -> falls to groq
         assert ring.provider() == "groq"
-        assert ring.model_override() == "llama-3.3-70b-versatile"
+        assert ring.model_override() == "openai/gpt-oss-120b"
         assert ring.advance() is False  # openai/anthropic/openrouter have no keys configured
 
 
@@ -192,10 +192,7 @@ def test_complete_fails_over_to_next_provider_on_quota_exhaustion():
     mock_sleep.assert_not_called()  # provider switch is immediate, no backoff wait
     assert ring.provider() == "groq"
     # the 2nd call must use groq's own model, not the caller's gemini model string
-    assert (
-        client.chat.completions.create.call_args_list[1].kwargs["model"]
-        == "llama-3.3-70b-versatile"
-    )
+    assert client.chat.completions.create.call_args_list[1].kwargs["model"] == "openai/gpt-oss-120b"
 
 
 @patch("src.utils.llm_client._rate_limiter", _RateLimiter(max_per_minute=999))

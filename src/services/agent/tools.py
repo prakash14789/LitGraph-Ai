@@ -50,7 +50,7 @@ async def search_knowledge_graph(
     way query.py already does, without re-deriving them."""
     seeds = retrieve_seeds(query, collection_id=collection_id)
     subgraph = await retrieve_subgraph(seeds, hops=hops, collection_id=collection_id)
-    ranked = score_subgraph(subgraph, seeds, top_k=top_k)
+    ranked = score_subgraph(subgraph, seeds, query=query, top_k=top_k)
     context = build_context(ranked, seeds)
     return SearchResult(
         context_text=context.text,

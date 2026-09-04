@@ -35,10 +35,14 @@ ticket; anything else — Author, Metric, Claim — sorts after all three).
 
 from collections import deque
 from dataclasses import dataclass
+from difflib import SequenceMatcher
+
+import numpy as np
 
 from src.config import settings
 from src.services.retrieval.graph_retriever import GraphEdge, GraphNode, Subgraph
 from src.services.retrieval.vector_retriever import SeedResult
+from src.vectorstore.embedder import embed
 
 # Ticket-literal tie-break order. Labels not listed here (Author, Metric,
 # Claim) sort after all three.
@@ -64,6 +68,7 @@ class RankedSubgraph:
 def score_subgraph(
     subgraph: Subgraph,
     seeds: SeedResult,
+    query: str | None = None,
     top_k: int | None = None,
     alpha: float | None = None,
     beta: float | None = None,
@@ -73,9 +78,13 @@ def score_subgraph(
     beta = settings.hybrid_beta if beta is None else beta
     gamma = settings.hybrid_gamma if gamma is None else gamma
     top_k = top_k or settings.context_max_nodes
+    # See context_nodes_per_paper's docstring (config.py) — scales the cut
+    # with how many distinct papers retrieval actually touched, floor at
+    # the configured top_k, capped at 3x.
+    top_k = max(top_k, min(top_k * 3, settings.context_nodes_per_paper * len(seeds.paper_ids)))
 
     distances = _bfs_distances(subgraph.edges, set(subgraph.seed_ids))
-    similarities = _vector_similarities(subgraph.nodes, seeds)
+    similarities = _vector_similarities(subgraph.nodes, seeds, query)
 
     scored = []
     for node in subgraph.nodes:
@@ -96,11 +105,61 @@ def score_subgraph(
         )
 
     scored.sort(key=lambda s: (-s.score, _type_rank(s.node.labels)))
-    top = scored[:top_k]
+    top = _dedupe_near_duplicates(scored, top_k)
 
     kept_ids = {s.node.node_id for s in top}
     kept_edges = [e for e in subgraph.edges if e.source_id in kept_ids and e.target_id in kept_ids]
     return RankedSubgraph(nodes=top, edges=kept_edges)
+
+
+# P1.3, 2026-08-25: near-duplicate suppression, distinct from Fix 1's
+# query-relevance embeddings above. difflib, not another embed() pass — the
+# duplicates actually observed live were near-identical *text* (multiple
+# worded variants of "BERT advances the state of the art for eleven NLP
+# tasks", differing only in trailing punctuation/whitespace from repeated
+# extraction across sections), which a cheap string-similarity check
+# catches directly; a second embedding pass over the same signal would be
+# more code for no better an answer to the actual observed failure shape.
+_DEDUPE_SIMILARITY_THRESHOLD = 0.90
+
+
+def _dedupe_near_duplicates(scored: list[ScoredNode], top_k: int) -> list[ScoredNode]:
+    """Walks the already best-first list, keeping a node unless its text is
+    a near-duplicate of one already kept — so near-identical claims don't
+    both occupy a slot that could have gone to a distinct fact. Skips the
+    comparison pass entirely when there's nothing to prune."""
+    if len(scored) <= top_k:
+        return scored[:top_k]
+
+    kept: list[ScoredNode] = []
+    kept_texts: list[str] = []
+    for candidate in scored:
+        text = _dedupe_text(candidate.node)
+        if text and any(
+            SequenceMatcher(None, text, k).ratio() >= _DEDUPE_SIMILARITY_THRESHOLD
+            for k in kept_texts
+        ):
+            continue
+        kept.append(candidate)
+        kept_texts.append(text)
+        if len(kept) == top_k:
+            return kept
+
+    # Same top-up backstop as vanilla_rag/retriever.py's MMR pass — a
+    # duplicate-heavy candidate pool can run out before filling top_k.
+    kept_ids = {s.node.node_id for s in kept}
+    for candidate in scored:
+        if candidate.node.node_id not in kept_ids:
+            kept.append(candidate)
+            if len(kept) == top_k:
+                break
+    return kept
+
+
+def _dedupe_text(node: GraphNode) -> str:
+    props = node.properties
+    raw = props.get("text") or props.get("canonical_name") or props.get("title") or ""
+    return " ".join(raw.lower().split())
 
 
 def _bfs_distances(edges: list[GraphEdge], seed_ids: set[str]) -> dict[str, int]:
@@ -129,7 +188,31 @@ def _avg_confidence(node_id: str, edges: list[GraphEdge]) -> float:
     return sum(incident) / len(incident) if incident else 0.0
 
 
-def _vector_similarities(nodes: list[GraphNode], seeds: SeedResult) -> dict[str, float]:
+def _vector_similarities(
+    nodes: list[GraphNode], seeds: SeedResult, query: str | None
+) -> dict[str, float]:
+    """Live finding 2026-08-25 (multi-entity comparison eval): every node
+    reached only by graph traversal — not itself an entity seed, not a Paper
+    riding a chunk-seed match — used to fall straight to 0.0 here, no matter
+    how relevant its own text actually is to the query. Harmless for a
+    single-topic question (one paper dominates the subgraph either way), but
+    for an N-paper comparison the top_k cut is shared across every paper's
+    Method/Dataset/Claim nodes, all reached at the same 1-hop distance with
+    similarly-high extraction confidence — so with zero relevance signal
+    between them, the cut degenerates into "whichever facts happened to be
+    extracted with the highest confidence," regardless of topical relevance.
+    Confirmed live: a genuinely on-topic ALBERT throughput-tradeoff claim
+    (confidence 0.91) lost its top-20 slot to three irrelevant prior-work
+    citations (Maskgan/Glove/U-net, confidence 1.0) — rank #62 of 200 purely
+    on that tie-break, even though its own embedding is *more* similar to
+    the query than any of those. Query embeds against the entity/claim
+    embeddings the ingestion pipeline already writes for every node (same
+    model, same vector space as the entity-seed scores above) — no new
+    embedding source, just applying the one that already exists to nodes
+    that were previously skipped because they weren't a top-K seed
+    themselves. `query=None` (tests, or a caller with no query string) keeps
+    the old zero-fill behavior — this is an additive signal, not a
+    replacement for the seed/chunk lookups above."""
     similarities = {e.node_id: e.score for e in seeds.entities}
 
     best_chunk_score_by_paper: dict[str, float] = {}
@@ -139,13 +222,42 @@ def _vector_similarities(nodes: list[GraphNode], seeds: SeedResult) -> dict[str,
                 best_chunk_score_by_paper.get(c.paper_id, 0.0), c.score
             )
 
+    remaining: list[GraphNode] = []
     for node in nodes:
+        if node.node_id in similarities:
+            continue
         if "Paper" in node.labels:
             paper_id = node.properties.get("paper_id")
             if paper_id in best_chunk_score_by_paper:
-                similarities.setdefault(node.node_id, best_chunk_score_by_paper[paper_id])
+                similarities[node.node_id] = best_chunk_score_by_paper[paper_id]
+                continue
+        remaining.append(node)
+
+    if query and remaining:
+        vectors = embed([query, *[_node_text(n) for n in remaining]])
+        query_vec, node_vecs = np.array(vectors[0]), vectors[1:]
+        for node, vec in zip(remaining, node_vecs, strict=True):
+            similarities[node.node_id] = _cosine(query_vec, np.array(vec))
 
     return similarities
+
+
+def _node_text(node: GraphNode) -> str:
+    """Same field-priority as context_builder._display_name — the text
+    that best represents this node for embedding purposes."""
+    props = node.properties
+    return (
+        props.get("canonical_name")
+        or props.get("name")
+        or props.get("text")
+        or props.get("title")
+        or node.node_id
+    )
+
+
+def _cosine(a: np.ndarray, b: np.ndarray) -> float:
+    denom = np.linalg.norm(a) * np.linalg.norm(b)
+    return float(np.dot(a, b) / denom) if denom else 0.0
 
 
 def _type_rank(labels: list[str]) -> int:

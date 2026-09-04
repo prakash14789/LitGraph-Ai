@@ -220,7 +220,7 @@ async def _query_graphrag_impl(body: QueryRequest, db: AsyncSession) -> QueryRes
     collection_id = str(body.collection_id) if body.collection_id else None
     seeds = retrieve_seeds(body.query, collection_id=collection_id)
     subgraph = await retrieve_subgraph(seeds, hops=body.hops, collection_id=collection_id)
-    ranked = score_subgraph(subgraph, seeds, top_k=body.top_k)
+    ranked = score_subgraph(subgraph, seeds, query=body.query, top_k=body.top_k)
     context = build_context(ranked, seeds)
     answer = await asyncio.to_thread(generate_graphrag_answer, body.query, context)
     citations = await _build_citations(db, ranked, seeds)
@@ -329,6 +329,15 @@ async def query_vanilla(
     return result
 
 
+async def _paper_ids_for_collection(db: AsyncSession, collection_id: str) -> list[str]:
+    """P0.1, 2026-08-25 — retrieve()'s per-paper quota needs the actual ids
+    (one Qdrant query per paper), not just a count. vanilla_rag/retriever.py
+    is deliberately DB-free (matches vector_retriever.py/store.py), so the
+    route layer resolves this here and passes the plain list down."""
+    result = await db.execute(select(Paper.id).where(Paper.collection_id == collection_id))
+    return [str(pid) for pid in result.scalars().all()]
+
+
 async def _query_vanilla_impl(
     request: VanillaQueryRequest, db: AsyncSession
 ) -> VanillaQueryResponse:
@@ -339,7 +348,10 @@ async def _query_vanilla_impl(
     start = time.monotonic()
 
     collection_id = str(request.collection_id) if request.collection_id else None
-    chunks = retrieve(request.query, top_k=request.top_k, collection_id=collection_id)
+    paper_ids = await _paper_ids_for_collection(db, collection_id) if collection_id else None
+    chunks = retrieve(
+        request.query, top_k=request.top_k, collection_id=collection_id, paper_ids=paper_ids
+    )
     generated = await asyncio.to_thread(generate_answer, request.query, chunks)
     titles = await _paper_titles(db, {c.paper_id for c in chunks})
 
