@@ -17,7 +17,7 @@ instead of that route.
 from dataclasses import dataclass
 
 from src.services.retrieval.context_builder import build_context
-from src.services.retrieval.graph_retriever import retrieve_subgraph
+from src.services.retrieval.graph_retriever import retrieve_subgraph_for_query
 from src.services.retrieval.hybrid_scorer import RankedSubgraph, score_subgraph
 from src.services.retrieval.vector_retriever import SeedResult, retrieve_seeds
 
@@ -35,6 +35,8 @@ class SearchResult:
     ranked: RankedSubgraph
     seeds: SeedResult
     graph_nodes_count: int  # raw (pre-ranking) subgraph size, for RetrievalStats parity
+    enumerative: bool = False  # see graph_retriever.retrieve_subgraph_for_query
+    edges_available: int | None = None
 
 
 async def search_knowledge_graph(
@@ -44,13 +46,22 @@ async def search_knowledge_graph(
     hops: int | None = None,
 ) -> SearchResult:
     """The agent's one retrieval tool. Runs the full existing hybrid
-    pipeline: vector seeds -> graph traversal -> hybrid scoring -> context
-    assembly. Returns the ranked subgraph + seeds too (not just prompt
-    text) so the caller can build citations/retrieved_subgraph the same
-    way query.py already does, without re-deriving them."""
+    pipeline: vector seeds -> graph traversal (or, for an enumerative
+    "list all X" question, a direct exhaustive edge traversal instead — see
+    retrieve_subgraph_for_query) -> hybrid scoring -> context assembly.
+    Returns the ranked subgraph + seeds too (not just prompt text) so the
+    caller can build citations/retrieved_subgraph the same way query.py
+    already does, without re-deriving them."""
     seeds = retrieve_seeds(query, collection_id=collection_id)
-    subgraph = await retrieve_subgraph(seeds, hops=hops, collection_id=collection_id)
-    ranked = score_subgraph(subgraph, seeds, query=query, top_k=top_k)
+    plan = await retrieve_subgraph_for_query(query, seeds, hops=hops, collection_id=collection_id)
+    subgraph = plan.subgraph
+    # plan.seeds — chunks narrowed to the anchor's own paper(s) for the
+    # enumerative path (graph_retriever._scope_chunks_to_anchor), identical
+    # to `seeds` otherwise. See query.py's own _query_graphrag_impl for the
+    # same substitution.
+    seeds = plan.seeds
+    effective_top_k = len(subgraph.nodes) if plan.enumerative else top_k
+    ranked = score_subgraph(subgraph, seeds, query=query, top_k=effective_top_k)
     context = build_context(ranked, seeds)
     return SearchResult(
         context_text=context.text,
@@ -59,4 +70,6 @@ async def search_knowledge_graph(
         ranked=ranked,
         seeds=seeds,
         graph_nodes_count=len(subgraph.nodes),
+        enumerative=plan.enumerative,
+        edges_available=plan.edges_available,
     )

@@ -306,9 +306,16 @@ export function PapersPage() {
         <StatCard label="Failed" value={stats.failed} icon={XCircle} tone="text-destructive bg-destructive/10" />
       </div>
 
+      {(papersQuery.isError || collectionsQuery.isError) && (
+        <p className="mt-4 text-sm text-destructive">
+          Couldn't reach the server — papers/collections may show as empty even though they
+          aren't. Check that the backend is running, then reload.
+        </p>
+      )}
+
       <div className="mt-6 space-y-2">
         {papersQuery.isLoading && <p className="text-sm text-muted-foreground">Loading papers…</p>}
-        {!papersQuery.isLoading && papers.length === 0 && (
+        {!papersQuery.isLoading && !papersQuery.isError && papers.length === 0 && (
           <p className="text-sm text-muted-foreground">No papers yet — upload one above.</p>
         )}
         {papers.map((paper) => (

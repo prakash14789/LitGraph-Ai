@@ -76,6 +76,14 @@ class RetrievalStats(BaseModel):
     context_tokens: int
     context_truncated: bool
     latency_ms: int
+    # Enumerative/completeness-query fields (query_intent.py) — enumerative
+    # is True only when the exhaustive direct-edge traversal ran instead of
+    # the usual similarity-ranked top-k cut; edges_available is the true
+    # total edge count when even that traversal's own safety cap had to
+    # trim results (None the rest of the time — including every ordinary
+    # query, which never sets it).
+    enumerative: bool = False
+    edges_available: int | None = None
 
 
 class QueryResponse(BaseModel):

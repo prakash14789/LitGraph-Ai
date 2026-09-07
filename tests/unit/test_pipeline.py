@@ -4,9 +4,19 @@ was passed into extraction prompts completely untruncated, and one
 oversized (likely mis-parsed) section blew past Groq's per-request token
 cap and crashed the whole paper's extraction with no way to resume."""
 
-from unittest.mock import patch
+import uuid
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-from src.services.ingestion.entity_extractor import ExtractedClaim, SectionExtraction
+import pytest
+
+from src.services.ingestion import pipeline
+from src.services.ingestion.entity_extractor import (
+    ExtractedClaim,
+    ExtractedMethod,
+    SectionExtraction,
+)
+from src.services.ingestion.entity_resolver import ResolutionResult
 from src.services.ingestion.pipeline import (
     _MAX_SECTION_CHARS,
     _TARGET_TYPE_BY_REL,
@@ -20,6 +30,8 @@ from src.services.ingestion.pipeline import (
     _truncate_sections,
 )
 from src.services.ingestion.relation_extractor import ExtractedRelation
+
+pytestmark = pytest.mark.anyio
 
 
 def test_truncate_sections_leaves_short_sections_untouched():
@@ -248,3 +260,66 @@ def test_drop_conflicting_trained_on_keeps_trained_on_for_a_different_dataset():
     kept = _drop_conflicting_trained_on(entries)
 
     assert {r.relation_type for r, _, _ in kept} == {"TRAINED_ON", "EVALUATES_ON"}
+
+
+async def test_write_graph_survives_one_section_extraction_failure():
+    """Live bug (2026-09-05): extract_entities() exhausting every LLM
+    provider on ONE section used to raise out of _write_graph() entirely —
+    discarding every OTHER section's already-successful extraction, and
+    even skipping the paper's own node (write_paper() only runs after this
+    loop finishes). Confirmed live: a real paper with 7 good sections and 1
+    bad one landed with zero graph nodes, not even itself. A failing
+    section must now just contribute nothing, like a genuinely empty one."""
+    paper = SimpleNamespace(
+        id=uuid.uuid4(),
+        title="Test Paper",
+        authors=["A. Author"],
+        year=None,
+        venue=None,
+        abstract=None,
+        collection_id=None,
+        sections={"good": "some real section text", "bad": "a section whose LLM call dies"},
+    )
+    job = SimpleNamespace(status=None, entities_found=0, relations_found=0)
+    session = AsyncMock()
+
+    good_extraction = SectionExtraction(
+        methods=[ExtractedMethod(name="Widget", description="d", category="c", confidence=0.9)]
+    )
+    resolution = ResolutionResult(
+        decision="create",
+        matched_id=None,
+        canonical_name="Widget",
+        aliases=[],
+        description="d",
+        method="none",
+        rationale="new entity",
+    )
+
+    def fake_extract_entities(section_name, _text):
+        if section_name == "bad":
+            raise RuntimeError("all providers exhausted")
+        return good_extraction
+
+    with (
+        patch.object(pipeline.extraction_cache, "load", return_value=None),
+        patch.object(pipeline.extraction_cache, "save"),
+        patch.object(pipeline, "extract_entities", side_effect=fake_extract_entities),
+        patch.object(pipeline, "extract_intra_paper_relations", return_value=[]),
+        patch.object(pipeline, "extract_cross_paper_relations", return_value=[]),
+        patch.object(pipeline, "fetch_candidate_entities", new=AsyncMock(return_value=[])),
+        patch.object(pipeline, "write_paper", new=AsyncMock(return_value="paper-node")),
+        patch.object(pipeline, "write_authors", new=AsyncMock(return_value=[])),
+        patch.object(pipeline, "resolve_entity", return_value=resolution),
+        patch.object(
+            pipeline, "write_named_entity", new=AsyncMock(return_value="entity-node")
+        ) as write_named_entity,
+        patch.object(pipeline, "write_claim", new=AsyncMock(return_value="claim-node")),
+        patch.object(pipeline, "write_relationship", new=AsyncMock()),
+    ):
+        await pipeline._write_graph(session, job, paper)  # must not raise
+
+    # The "good" section's entity still got resolved and written despite
+    # the "bad" section's extraction blowing up.
+    write_named_entity.assert_called_once()
+    assert job.entities_found == 1

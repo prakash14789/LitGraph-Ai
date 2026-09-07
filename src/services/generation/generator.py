@@ -28,12 +28,15 @@ _SYSTEM_PROMPT = (
     "knowledge. When you state a fact, name the paper it comes from (papers "
     "appear in the context as 'Title') and reference the specific relationship "
     "or chunk it's grounded in. If asked to contrast or compare two things, "
-    "check RELATIONSHIPS first for a direct edge between them (e.g. EXTENDS, "
-    "OUTPERFORMS) and quote its evidence text precisely rather than "
-    "paraphrasing from a general sense of the topic — a specific claim's exact "
-    "reasoning matters more here than a fluent-sounding summary. If the "
-    "context doesn't contain enough information to answer the question, say "
-    'plainly: "I don\'t know based on the available papers." Do not guess.'
+    "prefer a direct RELATIONSHIP edge between them (e.g. EXTENDS, OUTPERFORMS) "
+    "when one exists, and quote its evidence text precisely rather than "
+    "paraphrasing from a general sense of the topic. A direct edge is a bonus, "
+    "not a requirement — if no single edge connects them, still build the "
+    "comparison from what the ENTITIES, CLAIMS, and other RELATIONSHIPS say "
+    "about each one individually; that's real grounded content too, not a "
+    'guess. Only say plainly "I don\'t know based on the available papers" '
+    "if the context genuinely lacks grounding for one or both things being "
+    "compared. Do not invent facts beyond what's given."
 )
 
 

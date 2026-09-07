@@ -1,15 +1,17 @@
-"""Unit tests for graph_retriever._filter_by_collection — pure computation
-over hand-built Subgraph/GraphNode/GraphEdge, no Neo4j needed (same
-rationale as test_context_builder.py/test_hybrid_scorer.py). The real
-Cypher traversal this filters is covered separately by
-tests/integration/test_graph_retriever.py."""
+"""Unit tests for graph_retriever._filter_by_collection and
+_scope_chunks_to_anchor — pure computation over hand-built
+Subgraph/GraphNode/GraphEdge/SeedResult, no Neo4j needed (same rationale as
+test_context_builder.py/test_hybrid_scorer.py). The real Cypher traversal
+these filter is covered separately by tests/integration/test_graph_retriever.py."""
 
 from src.services.retrieval.graph_retriever import (
     GraphEdge,
     GraphNode,
     Subgraph,
     _filter_by_collection,
+    _scope_chunks_to_anchor,
 )
+from src.services.retrieval.vector_retriever import ChunkSeed, SeedResult
 
 
 def _paper(node_id: str, collection_id: str | None) -> GraphNode:
@@ -84,3 +86,82 @@ def test_empty_subgraph_stays_empty():
 
     assert filtered.nodes == []
     assert filtered.edges == []
+
+
+# --- _scope_chunks_to_anchor (audit finding: exhaustive-path chunk noise) --
+
+
+def _chunk(paper_id: str) -> ChunkSeed:
+    return ChunkSeed(
+        paper_id=paper_id, text=f"chunk from {paper_id}", section_name="intro", score=0.9
+    )
+
+
+def test_scopes_to_the_single_anchor_paper():
+    # "What methods does DeBERTa use?" shape — anchor IS the Paper.
+    subgraph = Subgraph(
+        nodes=[_paper("deberta", "?"), _method("m", "Adam")],
+        edges=[GraphEdge("deberta", "m", "USES_METHOD", {})],
+        seed_ids=["deberta"],
+    )
+    subgraph.nodes[0].properties["paper_id"] = "deberta-pid"
+    seeds = SeedResult(
+        entities=[],
+        chunks=[_chunk("deberta-pid"), _chunk("unrelated-pid")],
+        paper_ids=["deberta-pid", "unrelated-pid"],
+    )
+
+    scoped = _scope_chunks_to_anchor(seeds, subgraph)
+
+    assert [c.paper_id for c in scoped.chunks] == ["deberta-pid"]
+
+
+def test_keeps_every_paper_for_a_method_anchored_cross_paper_question():
+    # "Which papers use BERT?" shape — the anchor is the Method node
+    # itself, not a Paper, so ALL papers connected to it in the subgraph
+    # are legitimate, not just one. Scoping to "the anchor's own paper_id"
+    # would be wrong here (the anchor has none) and scoping to only the
+    # first connected paper would wrongly narrow a genuinely cross-paper
+    # question — this is the exact risk flagged when this fix was audited.
+    subgraph = Subgraph(
+        nodes=[
+            _method("bert", "BERT"),
+            _paper("a", "?"),
+            _paper("b", "?"),
+            _paper("c", "?"),
+        ],
+        edges=[],
+        seed_ids=["bert"],
+    )
+    for node, pid in zip(subgraph.nodes[1:], ["paper-A", "paper-B", "paper-C"], strict=True):
+        node.properties["paper_id"] = pid
+    seeds = SeedResult(
+        entities=[],
+        chunks=[_chunk("paper-A"), _chunk("paper-B"), _chunk("paper-C"), _chunk("paper-UNRELATED")],
+        paper_ids=["paper-A", "paper-B", "paper-C", "paper-UNRELATED"],
+    )
+
+    scoped = _scope_chunks_to_anchor(seeds, subgraph)
+
+    assert sorted(c.paper_id for c in scoped.chunks) == ["paper-A", "paper-B", "paper-C"]
+
+
+def test_falls_back_to_original_chunks_when_no_paper_node_present():
+    subgraph = Subgraph(nodes=[_method("m", "BERT")], edges=[], seed_ids=["m"])
+    seeds = SeedResult(entities=[], chunks=[_chunk("x")], paper_ids=["x"])
+
+    scoped = _scope_chunks_to_anchor(seeds, subgraph)
+
+    assert scoped is seeds
+
+
+def test_falls_back_to_original_chunks_when_scoping_would_leave_none():
+    subgraph = Subgraph(nodes=[_paper("p", "?")], edges=[], seed_ids=["p"])
+    subgraph.nodes[0].properties["paper_id"] = "p-pid"
+    seeds = SeedResult(
+        entities=[], chunks=[_chunk("some-other-paper")], paper_ids=["some-other-paper"]
+    )
+
+    scoped = _scope_chunks_to_anchor(seeds, subgraph)
+
+    assert scoped is seeds

@@ -430,7 +430,21 @@ async def _write_graph(session: AsyncSession, job: ExtractionJob, paper: Paper) 
             extractions[name] = _section_extraction_from_cache(cached)
             logger.info("pipeline.entities_cache_hit", paper_id=paper_id_str, section=name)
             continue
-        extractions[name] = extract_entities(name, text)
+        try:
+            extractions[name] = extract_entities(name, text)
+        except Exception as exc:
+            # Live finding: one section's LLM call exhausting every
+            # provider/key (e.g. a sustained upstream 502) used to raise out
+            # of this whole function, discarding every OTHER section's
+            # already-successful extraction and every entity/relation below
+            # it — a paper with 7 good sections and 1 bad one ended up with
+            # literally zero graph nodes, not even its own Paper node
+            # (write_paper() runs after this loop finishes). One section's
+            # transient failure now just means that section contributes
+            # nothing, same as a section genuinely containing no entities.
+            logger.warning("pipeline.section_entities_failed", section=name, error=str(exc))
+            extractions[name] = SectionExtraction(methods=[], datasets=[], metrics=[], claims=[])
+            continue
         extraction_cache.save(paper_id_str, name, "entities", asdict(extractions[name]))
     _drop_title_and_trivial_claims(extractions, paper.title)
     _dedupe_claims(extractions)
@@ -467,8 +481,16 @@ async def _write_graph(session: AsyncSession, job: ExtractionJob, paper: Paper) 
         own_names = [m.name for m in extractions[name].methods] + [
             d.name for d in extractions[name].datasets
         ]
-        intra = extract_intra_paper_relations(name, text, own_names)
-        cross = extract_cross_paper_relations(name, text, own_names, cross_candidate_tuples)
+        try:
+            intra = extract_intra_paper_relations(name, text, own_names)
+            cross = extract_cross_paper_relations(name, text, own_names, cross_candidate_tuples)
+        except Exception as exc:
+            # Same reasoning as the entities loop above — isolate one
+            # section's exhausted-provider failure instead of losing every
+            # other section's already-extracted relations.
+            logger.warning("pipeline.section_relations_failed", section=name, error=str(exc))
+            relations[name] = []
+            continue
         relations[name] = intra + cross
         extraction_cache.save(paper_id_str, name, "relations", [asdict(r) for r in relations[name]])
 
@@ -506,26 +528,51 @@ async def _write_graph(session: AsyncSession, job: ExtractionJob, paper: Paper) 
             for n in {c.name, *c.aliases}:
                 name_index[_norm(n)] = (c.id, c.entity_type)
 
+    # Live finding: resolve_entity()'s LLM-verification tiebreak call can
+    # exhaust every provider exactly like a section's own extraction call
+    # (same free-tier daily caps, same failover chain) — and when it does,
+    # the exception used to abort this whole loop, before the
+    # WRITING_GRAPH phase below ever runs. Every method/dataset resolved so
+    # far this iteration was already durably MERGEd into Neo4j (each
+    # write_named_entity() call commits immediately, not batched) — but
+    # since paper<->entity USES_METHOD/INTRODUCES/etc. edges are only
+    # written later, in the relations loop below, those nodes ended up
+    # existing in the graph while orphaned from THIS paper: confirmed live,
+    # DeBERTa landed with 6 Author nodes and 0 Methods/Datasets/Claims
+    # despite the log showing several Method entities actually written.
+    # One entity's failure now costs only that entity, same as the section
+    # loops above.
     for extraction in extractions.values():
         for m in extraction.methods:
-            resolution = resolve_entity(
-                ResolvableEntity(name=m.name, entity_type="Method", description=m.description),
-                candidates,
-            )
-            node_id = await write_named_entity(
-                "Method",
-                resolution,
-                paper_id=str(paper.id),
-                extra_properties={"category": m.category},
-            )
+            try:
+                resolution = resolve_entity(
+                    ResolvableEntity(name=m.name, entity_type="Method", description=m.description),
+                    candidates,
+                )
+                node_id = await write_named_entity(
+                    "Method",
+                    resolution,
+                    paper_id=str(paper.id),
+                    extra_properties={"category": m.category},
+                )
+            except Exception as exc:
+                logger.warning("pipeline.entity_resolution_failed", name=m.name, error=str(exc))
+                continue
             _index_entity(name_index, candidates, resolution, node_id, m.name, "Method")
         for d in extraction.datasets:
-            resolution = resolve_entity(
-                ResolvableEntity(name=d.name, entity_type="Dataset", description=""), candidates
-            )
-            node_id = await write_named_entity(
-                "Dataset", resolution, paper_id=str(paper.id), extra_properties={"domain": d.domain}
-            )
+            try:
+                resolution = resolve_entity(
+                    ResolvableEntity(name=d.name, entity_type="Dataset", description=""), candidates
+                )
+                node_id = await write_named_entity(
+                    "Dataset",
+                    resolution,
+                    paper_id=str(paper.id),
+                    extra_properties={"domain": d.domain},
+                )
+            except Exception as exc:
+                logger.warning("pipeline.entity_resolution_failed", name=d.name, error=str(exc))
+                continue
             _index_entity(name_index, candidates, resolution, node_id, d.name, "Dataset")
 
     job.status = JobStatus.WRITING_GRAPH
@@ -533,13 +580,17 @@ async def _write_graph(session: AsyncSession, job: ExtractionJob, paper: Paper) 
     relations_written = 0
     for extraction in extractions.values():
         for c in extraction.claims:
-            claim_id = await write_claim(str(paper.id), c.text, c.claim_type, c.confidence)
-            await write_relationship(
-                "REPORTS_RESULT",
-                paper_node_id,
-                claim_id,
-                {"confidence": c.confidence, "evidence_text": c.text},
-            )
+            try:
+                claim_id = await write_claim(str(paper.id), c.text, c.claim_type, c.confidence)
+                await write_relationship(
+                    "REPORTS_RESULT",
+                    paper_node_id,
+                    claim_id,
+                    {"confidence": c.confidence, "evidence_text": c.text},
+                )
+            except Exception as exc:
+                logger.warning("pipeline.claim_write_failed", text=c.text[:100], error=str(exc))
+                continue
             relations_written += 1
 
     # Resolve every relation to (source_id, target_id) first, filter, THEN
@@ -587,12 +638,18 @@ async def _write_graph(session: AsyncSession, job: ExtractionJob, paper: Paper) 
             linked.append((r, source_id, target_id))
 
     for r, source_id, target_id in _drop_conflicting_trained_on(linked):
-        await write_relationship(
-            r.relation_type,
-            source_id,
-            target_id,
-            {"confidence": r.confidence, "evidence_text": r.evidence_text, **r.properties},
-        )
+        try:
+            await write_relationship(
+                r.relation_type,
+                source_id,
+                target_id,
+                {"confidence": r.confidence, "evidence_text": r.evidence_text, **r.properties},
+            )
+        except Exception as exc:
+            logger.warning(
+                "pipeline.relation_write_failed", relation_type=r.relation_type, error=str(exc)
+            )
+            continue
         relations_written += 1
 
     job.entities_found = entities_found

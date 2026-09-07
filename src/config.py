@@ -80,6 +80,13 @@ class Settings(BaseSettings):
     # — far stricter than the RPM limit below, and not something backoff
     # retries fix (waiting a minute doesn't refill a daily quota).
     gemini_api_key_fallback: str = ""
+    # Optional 3rd Gemini key — same _KeyRing, same reasoning as Groq's
+    # fallback_2+ below: one more free key's ~20/day cap before falling to
+    # Groq/OpenRouter. Same _KeyRing, no new code needed beyond extending
+    # llm_client.py's _API_KEYS["gemini"] list.
+    gemini_api_key_fallback_2: str = ""
+    # Optional 4th Gemini key — same _KeyRing/_API_KEYS["gemini"] list.
+    gemini_api_key_fallback_3: str = ""
     # Free tier, no card, OpenAI-compatible endpoint — same shape as the
     # other three providers, no new SDK needed. Meaningfully higher daily cap
     # than Gemini's free tier (100K tokens/day on llama-3.3-70b-versatile vs

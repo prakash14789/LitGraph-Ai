@@ -21,6 +21,196 @@ and corrected.
 
 ---
 
+## 2026-09-05 session — GraphRAG dropped real edges on enumerative questions
+
+### Top-k similarity ranking silently dropped high-confidence direct edges on "list all X" questions
+- **Problem:** "What methods does DeBERTa's paper use?" returned only 4 of
+  7 real USES_METHOD edges — missing `Adam` and `UniLM`. Not a one-off:
+  the same "one shared top-K budget" shape already fixed twice before
+  (GraphRAG's graph-scorer cut, `vector_retriever.py`'s seed selection —
+  see the 2026-08-25 session entries above) — the recurrence meant the
+  underlying architectural gap was worked around per-symptom, not closed.
+- **Root cause, traced stage by stage, confirmed against raw Cypher before
+  writing any fix:** the pipeline has exactly one retrieval strategy
+  everywhere — embed the query, rank everything by similarity, keep the
+  top-K (`hybrid_scorer.py`'s `score_subgraph()`). That's right for
+  open-ended questions and structurally wrong for enumerative/completeness
+  ones, where the correct answer is a countable graph property (every
+  edge of one type from one already-known node), not a similarity-ranked
+  shortlist. Confirmed live: raw Cypher (`MATCH (p:Paper)-[rel:USES_METHOD]
+  ->(m) ...`) showed all 7 edges present, `Adam` at confidence 0.97 (the
+  *highest* of the 7) and `UniLM` at 0.95. Traced through
+  `graph_retriever.retrieve_subgraph()`: both nodes present in the raw
+  200-node subgraph (traversal itself is fine). Traced into
+  `hybrid_scorer.score_subgraph()`: both ranked #134/#140 of 200,
+  dramatically below the top_k=60 cutoff for this query — not because
+  `graph_distance` (1, favorable) or `avg_edge_confidence` (0.95-0.97,
+  *higher* than most of what survived) were weak, but because
+  `_vector_similarities()`'s per-node embedding fallback scored them
+  ~0.04-0.05 against ~0.15-0.2+ for the Claim nodes that displaced them —
+  a short proper-noun method name embeds poorly against a full
+  natural-language question relative to a full-sentence Claim on the same
+  topic, an intrinsic property of sentence embedders, not a tunable bug.
+  No amount of raising top_k fixes this class of question generically.
+  Checked whether `entity_top_k`/seed selection and context-expansion
+  breadth were conflated in one knob (the ticket's own hypothesis) —
+  they're not: seed selection (`entity_top_k`), traversal breadth
+  (`_MAX_NODES=200`), and the final rank cut (`context_max_nodes`) are
+  already three separate stages/knobs; the fix branches around all three
+  for this query shape rather than needing to further decouple them.
+- **Fix — a query-intent branch, not a bigger K:** new
+  `src/services/retrieval/query_intent.py` — a conservative heuristic
+  (trigger word AND a recognized relation-type keyword both present; no
+  LLM call, checked `agent/tools.py` first for anything to reuse — it's a
+  thin pass-through with no routing logic at all) classifies a query as
+  enumerative or not. `graph_retriever.py` gained `resolve_anchor_entities()`
+  (Neo4j fulltext name match — same `db.index.fulltext.queryNodes`
+  mechanism `/graph/search` already uses — not embedding similarity,
+  which has the identical short-name weakness that caused this bug in the
+  first place) and `retrieve_exhaustive()` (direct, un-ranked Cypher MATCH
+  of every edge of the relevant type(s) from the resolved anchor, capped
+  only for genuine safety at 200 and reporting `complete`/
+  `total_available` honestly rather than silently trimming — the exact
+  failure mode being fixed). `retrieve_subgraph_for_query()` is the one
+  shared entry point both callers (`api/routes/query.py`,
+  `services/agent/tools.py`) now use, so the branch lives in one place.
+  Every non-matching query is byte-for-byte the prior code path — strictly
+  additive, confirmed via full regression pass (149/149 unit tests, all
+  passing integration tests re-run; the 2 failures seen were proven
+  pre-existing via `git stash` on unmodified code: a cold-embedder-load
+  timing flake and an unrelated real-corpus-growth issue in
+  `vector_retriever.py`, a file this fix never touches).
+- **Anchor-resolution bug found and fixed while building this:**
+  `resolve_anchor_entities()`'s first version picked the single
+  highest-scoring fulltext match across Paper/Method/Dataset indexes —
+  but "DeBERTa" fulltext-matches *both* the Paper node and a same-named
+  Method node (the paper's own eponymous technique), and Lucene scores
+  the two-word Method match higher than the same term inside a long
+  title. That picked the Method node, which has zero of its own outgoing
+  USES_METHOD edges (every relation type here except EXTENDS/OUTPERFORMS/
+  DISTILLED_FROM always sources *from* a Paper) — exhaustive traversal
+  then correctly found nothing. Fixed by checking `paper_search` first,
+  falling back to method_/dataset_search only when no paper matches.
+  Caught by actually re-running the reproduction script after the first
+  version, not assumed correct from the code reading alone.
+- **Second bug found the same way, in the eval-harness addition:**
+  `tests/eval/run_eval.py`'s new `edge_recall()` metric wraps its own
+  Neo4j query in `asyncio.run()` per call (the script is otherwise sync)
+  — worked on the first question, crashed the second with "Task attached
+  to a different loop." Same root cause `src/graph/connection.py`'s
+  `get_driver()` singleton already has a documented fix for elsewhere in
+  this file (Celery's own async-driver-across-event-loops entry, further
+  up): pooled connections are tied to whichever loop created them.
+  Applied the same fix — `close_driver()` before each call's own loop
+  closes — and re-verified with two sequential calls, not just one.
+- **New non-LLM-judged eval metric:** `edge_recall()` in `run_eval.py` —
+  fetches a question's true `relation_type` edges from its `anchor_paper`
+  Neo4j node directly (ground truth is the graph itself, no judge needed)
+  and checks what fraction actually reached GraphRAG's
+  `retrieved_subgraph`. Wired into a new `"enumerative"` question category
+  (`enum-01`/`enum-02`/`enum-03` in `eval_dataset.json`, covering
+  RoBERTa/XLNet/ELECTRA — deliberately including a wider 10-edge fan-out
+  case, not just DeBERTa's 7-edge scale) and the markdown report, flagging
+  anything under 80% recall by name. Only questions carrying both new
+  optional fields opt in — every other question's result dict simply has
+  no `edge_recall` key.
+- **Known follow-up, out of scope this pass:** the exhaustive path's
+  `RELEVANT TEXT CHUNKS` section still comes from the original unscoped
+  vector chunk search (`seeds.chunks`), not the resolved anchor — for
+  DeBERTa's USES_METHOD question this pulled in chunks from unrelated
+  papers (CKD classification, N-BEATS) as noise alongside the now-complete
+  ENTITIES/RELATIONSHIPS sections. Doesn't reintroduce the correctness bug
+  (the LLM is instructed to answer only from context, and the complete
+  edge list is what actually answers an enumerative question) but is
+  avoidable waste of context budget — worth scoping chunks to the anchor
+  paper too if this path gets more use.
+
+---
+
+## 2026-09-04/05 session — Papers/Graph showing empty
+
+### GraphRAG refused cross-paper comparison questions when no single edge directly linked the two things
+- **Problem:** "How does DeBERTa's disentangled attention mechanism build on
+  the self-attention mechanism introduced in 'Attention Is All You Need'?"
+  — GraphRAG answered "I don't know based on the available papers." while
+  vanilla RAG, given the same underlying facts, answered correctly and in
+  detail. Looked like a retrieval/graph-data bug at first (matches this
+  session's other entries) but wasn't.
+- **Root cause:** confirmed by rebuilding the exact context GraphRAG sent to
+  the LLM (200 subgraph nodes, both papers' relevant entities/claims
+  present) — there is no single RELATIONSHIP edge directly connecting
+  DeBERTa's method to the Transformer's; each paper's facts sit in the same
+  context without being wired to each other (expected — nothing in the
+  extraction pipeline creates cross-paper "X builds on Y" edges). The
+  generator's own system prompt said "check RELATIONSHIPS first for a
+  direct edge between them... quote its evidence text precisely rather
+  than paraphrasing" — worded as informational guidance, but the model
+  read it as a hard requirement: no direct edge found → refuse, even with
+  ample individually-relevant material to construct a real comparison.
+  Vanilla RAG has no such instruction (raw chunk text only), which is why
+  it didn't hit this.
+- **Fix:** `src/services/generation/generator.py`'s `_SYSTEM_PROMPT` —
+  reworded so a direct edge is preferred when one exists but is explicitly
+  not required; the model is told to build the comparison from individual
+  ENTITIES/CLAIMS/RELATIONSHIPS when no single edge connects the two
+  things, and to only refuse when the context genuinely lacks grounding
+  for one or both sides. Verified live against local Ollama (bypassing the
+  app's exhausted cloud key ring) with the exact failing context+question:
+  produced a real, on-topic comparative answer instead of the refusal.
+  Existing generator unit tests (4/4) still pass — none asserted the exact
+  old wording.
+
+### One section's/entity's exhausted-provider failure zeroed out a whole paper's graph
+- **Problem:** two freshly-ingested papers (an arXiv re-import of "Attention
+  Is All You Need", DeBERTa) showed `ingestion_status: completed` on the
+  Papers page but rendered with zero Methods/Datasets/Claims on the Graph
+  page — DeBERTa specifically showed only its Author nodes, nothing else.
+- **Root cause:** `pipeline.py`'s `_write_graph()` extracts every section
+  into an in-memory dict first, and only starts writing to Neo4j —
+  including the paper's own `Paper` node — after every section's
+  entity/relation extraction finishes. One section hitting a free-tier LLM
+  provider's exhausted-retries error (a real Nvidia/OpenRouter 502, later a
+  genuine OpenRouter `free-models-per-day` 429 once Groq/Gemini's own daily
+  caps were already spent earlier in the same run) raised out of the whole
+  function, discarding every OTHER section's already-successful
+  extraction. Confirmed directly against Neo4j: zero `Paper` node, zero
+  entities, for both papers — the `ExtractionJob` row was correctly marked
+  FAILED (this was never surfaced on the Papers page itself, which only
+  reflects the separate parse/chunk/embed phase — see pipeline.py's own
+  docstring on why those two are intentionally decoupled). A second,
+  identical-shape failure was found one phase later: the per-entity
+  `resolve_entity()`/`write_named_entity()` loop for Methods/Datasets
+  writes each entity to Neo4j *immediately* (not batched), but the
+  paper<->entity edges (`USES_METHOD`/`INTRODUCES`/...) are only written in
+  a later loop — so one entity's LLM-verification call exhausting every
+  provider mid-loop left every entity resolved *before* it durably written
+  to the graph but orphaned from this paper (no edge connecting them),
+  while every entity after it, and every Claim/relationship, never got
+  written at all. Confirmed live: DeBERTa's retry landed with 6 Author
+  nodes and 0 Methods/Datasets/Claims despite the worker log showing
+  several Method entities actually being merged into the graph elsewhere.
+- **Fix:** `pipeline.py` — wrapped each section's `extract_entities()` /
+  `extract_intra_paper_relations()`+`extract_cross_paper_relations()` call,
+  each entity's `resolve_entity()`+`write_named_entity()` call, each
+  claim's `write_claim()`+`write_relationship()` call, and each relation's
+  `write_relationship()` call in its own try/except — a single item's
+  failure now costs only that item (logged as a warning, same as an
+  already-existing "genuinely no entities here" case), instead of
+  discarding every other section/entity/claim/relation already resolved.
+  New regression test:
+  `test_write_graph_survives_one_section_extraction_failure` in
+  `tests/unit/test_pipeline.py`, mocking every LLM/Neo4j call. Separately
+  (not a code bug): the Celery worker itself had crashed hours earlier on
+  an unhandled `redis.exceptions.ReadOnlyError` during an Upstash
+  maintenance window — Celery's task-level retries don't cover a
+  connection-level failure like that, and running the worker natively
+  (no `docker compose`, no process supervisor) means it doesn't
+  self-restart the way `docker-compose.yml`'s `restart: unless-stopped`
+  would. Worth remembering to check the worker process is actually still
+  alive, not just "was started once this session."
+
+---
+
 ## 2026-08-25 session — GraphRAG comparison queries + LLM failover
 
 ### P0.2 follow-up: AFTER's balanced retrieval still scored 6/8 — root cause pinned down, not just pattern-matched

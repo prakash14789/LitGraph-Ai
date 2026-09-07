@@ -37,6 +37,7 @@ Usage: poetry run python -m tests.eval.run_eval
 (from repo root, backend + worker containers up, dataset papers ingested).
 """
 
+import asyncio
 import json
 import re
 import time
@@ -47,6 +48,8 @@ import httpx
 from openai import OpenAI
 
 from src.config import settings
+from src.graph.connection import close_driver, get_driver
+from src.services.retrieval.graph_retriever import _KNOWN_REL_TYPES
 from src.utils.llm_json import parse_json_response
 
 API_BASE_URL = "http://localhost:8000/api/v1"
@@ -135,6 +138,78 @@ def _recall(source_titles: list[str], cited_titles: list[str]) -> float:
     return hits / len(source_titles)
 
 
+# EVAL-003 — edge-recall completeness check, added alongside the query-
+# intent/exhaustive-traversal fix for the live DeBERTa/USES_METHOD bug
+# (graph_retriever.py's query_intent.py + retrieve_exhaustive): a query
+# scoring 1.0 on the LLM judge and 1.0 on _recall() above can still have
+# silently dropped real edges — that bug's own DeBERTa case did (both
+# systems' *citations* correctly listed the DeBERTa paper; the missing
+# facts were *inside* it). This is checkable directly against the graph
+# itself, no judge needed: fetch every ground-truth edge of a question's
+# `relation_type` from its `anchor_paper` Neo4j node, then see what
+# fraction of those target names actually made it into GraphRAG's
+# retrieved_subgraph. Only questions carrying both fields (the
+# "enumerative" category, see eval_dataset.json) get this check — every
+# other question's dict just won't have an "edge_recall" key, same
+# opt-in shape as query_intent.py's classifier itself.
+EDGE_RECALL_THRESHOLD = 0.8
+
+
+def _fetch_ground_truth_edge_names(anchor_title: str, relation_type: str) -> list[str]:
+    """The ground truth IS the graph — direct Cypher, no LLM judge involved.
+    relation_type is checked against _KNOWN_REL_TYPES (same safety contract
+    graph_retriever.py's own interpolated-type queries already use) before
+    it touches the query string. Own event loop per call: this script is
+    otherwise sync (httpx.Client, sequential question loop), same
+    sync/async bridge shape as src/tasks/ingest_task.py's asyncio.run().
+    Live finding building this: get_driver()'s driver is a process-lifetime
+    singleton whose pooled connections are tied to whichever event loop
+    created them (src/graph/connection.py) — asyncio.run() gives every call
+    here a *fresh* loop, so a second call reusing the first call's pooled
+    connection crashed with "Task attached to a different loop", the exact
+    class of bug problemfaced.md already documents for Celery. Same fix:
+    close_driver() before this call's loop closes, so the next call starts
+    clean instead of inheriting a stale connection."""
+    if relation_type not in _KNOWN_REL_TYPES:
+        return []
+
+    async def _query() -> list[str]:
+        driver = get_driver()
+        try:
+            async with driver.session() as session:
+                result = await session.run(
+                    f"MATCH (p:Paper {{title: $title}})-[rel:{relation_type}]-(n) "
+                    "RETURN DISTINCT coalesce(n.canonical_name, n.title, n.name) AS name",
+                    title=anchor_title,
+                )
+                return [r["name"] async for r in result if r["name"]]
+        finally:
+            await close_driver()
+
+    return asyncio.run(_query())
+
+
+def _retrieved_node_names(retrieved_subgraph: dict) -> list[str]:
+    names = []
+    for n in retrieved_subgraph.get("nodes", []):
+        props = n.get("properties", {})
+        names.append(props.get("canonical_name") or props.get("name") or props.get("title") or "")
+    return [n for n in names if n]
+
+
+def edge_recall(anchor_paper: str, relation_type: str, retrieved_subgraph: dict) -> float | None:
+    """Fraction of the anchor's true `relation_type` edges (per Neo4j
+    itself) whose target name shows up in what GraphRAG actually
+    retrieved. None when the anchor has zero such edges — nothing to
+    recall, not a 0.0 failure."""
+    ground_truth = _fetch_ground_truth_edge_names(anchor_paper, relation_type)
+    if not ground_truth:
+        return None
+    retrieved_norm = {_norm_title(n) for n in _retrieved_node_names(retrieved_subgraph)}
+    hits = sum(1 for name in ground_truth if _norm_title(name) in retrieved_norm)
+    return hits / len(ground_truth)
+
+
 def _run_one(client: httpx.Client, q: dict, title_by_id: dict[str, str]) -> dict:
     source_titles = [title_by_id[pid] for pid in q["source_papers"] if pid in title_by_id]
 
@@ -156,7 +231,7 @@ def _run_one(client: httpx.Client, q: dict, title_by_id: dict[str, str]) -> dict
         flush=True,
     )
 
-    return {
+    result = {
         "id": q["id"],
         "category": q["category"],
         "question": q["question"],
@@ -175,6 +250,22 @@ def _run_one(client: httpx.Client, q: dict, title_by_id: dict[str, str]) -> dict
             "recall": _recall(source_titles, vanilla_cited),
         },
     }
+
+    # Only "enumerative"-category questions carry these two fields — every
+    # other question just skips this block, no edge_recall key at all (see
+    # this module's edge_recall() docstring).
+    if q.get("anchor_paper") and q.get("relation_type"):
+        recall = edge_recall(
+            q["anchor_paper"], q["relation_type"], data["graphrag"]["retrieved_subgraph"]
+        )
+        result["edge_recall"] = recall
+        if recall is not None and recall < EDGE_RECALL_THRESHOLD:
+            print(
+                f"    ⚠ edge_recall={recall:.2f} below {EDGE_RECALL_THRESHOLD} threshold",
+                flush=True,
+            )
+
+    return result
 
 
 def run() -> dict:
@@ -217,6 +308,17 @@ def summarize(run_output: dict) -> dict:
             "recall": _avg([r[system]["recall"] for r in rows]),
         }
 
+    # Edge recall only exists on "enumerative"-category rows (edge_recall
+    # key present and not None — an anchor with zero ground-truth edges of
+    # its own is excluded rather than dragging the average toward a 0.0
+    # that isn't a real failure, see edge_recall()'s own docstring).
+    edge_recalls = [r["edge_recall"] for r in results if r.get("edge_recall") is not None]
+    below_threshold = [
+        r["id"]
+        for r in results
+        if r.get("edge_recall") is not None and r["edge_recall"] < EDGE_RECALL_THRESHOLD
+    ]
+
     return {
         "overall": {
             "graphrag": system_stats(results, "graphrag"),
@@ -230,6 +332,11 @@ def summarize(run_output: dict) -> dict:
             for cat, rows in by_category.items()
         },
         "avg_latency_ms": _avg([r["latency_ms"] for r in results]),
+        "edge_recall": {
+            "avg": _avg(edge_recalls) if edge_recalls else None,
+            "n_questions": len(edge_recalls),
+            "below_threshold": below_threshold,
+        },
     }
 
 
@@ -264,6 +371,26 @@ def render_markdown(run_output: dict, summary: dict) -> str:
             f"| {cat} | {s['graphrag']['accuracy']} | {s['vanilla']['accuracy']} "
             f"| {s['graphrag']['recall']} | {s['vanilla']['recall']} |"
         )
+
+    # EVAL-003 — ground-truth completeness, no LLM judge: see edge_recall()'s
+    # own docstring. Only present when the dataset has "enumerative" rows.
+    er = summary["edge_recall"]
+    if er["n_questions"]:
+        lines += [
+            "",
+            "## Edge recall (completeness, ground-truth — not LLM-judged)",
+            "",
+            f"GraphRAG retrieved {er['avg']:.0%} of the true graph edges on average, across "
+            f"{er['n_questions']} enumerative question(s) (threshold: {EDGE_RECALL_THRESHOLD:.0%}).",
+        ]
+        if er["below_threshold"]:
+            lines.append(
+                f"⚠ Below threshold: {', '.join(er['below_threshold'])} — retrieval silently "
+                "dropped real edges on these, same failure shape as the DeBERTa/USES_METHOD bug "
+                "this metric exists to catch going forward."
+            )
+        else:
+            lines.append("No question fell below threshold this run.")
 
     wins = [r for r in run_output["results"] if r["graphrag"]["score"] > r["vanilla"]["score"]]
     lines += ["", "## Examples where GraphRAG won", ""]

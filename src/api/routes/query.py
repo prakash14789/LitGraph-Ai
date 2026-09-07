@@ -54,7 +54,7 @@ from src.repositories import query_log_repository
 from src.services.generation.faithfulness import check_faithfulness
 from src.services.generation.generator import generate_answer as generate_graphrag_answer
 from src.services.retrieval.context_builder import build_context
-from src.services.retrieval.graph_retriever import retrieve_subgraph
+from src.services.retrieval.graph_retriever import retrieve_subgraph_for_query
 from src.services.retrieval.hybrid_scorer import RankedSubgraph, score_subgraph
 from src.services.retrieval.vector_retriever import SeedResult, retrieve_seeds
 from src.services.vanilla_rag.generator import generate_answer
@@ -219,8 +219,23 @@ async def _query_graphrag_impl(body: QueryRequest, db: AsyncSession) -> QueryRes
 
     collection_id = str(body.collection_id) if body.collection_id else None
     seeds = retrieve_seeds(body.query, collection_id=collection_id)
-    subgraph = await retrieve_subgraph(seeds, hops=body.hops, collection_id=collection_id)
-    ranked = score_subgraph(subgraph, seeds, query=body.query, top_k=body.top_k)
+    plan = await retrieve_subgraph_for_query(
+        body.query, seeds, hops=body.hops, collection_id=collection_id
+    )
+    subgraph = plan.subgraph
+    # plan.seeds, not the original `seeds` — for the enumerative path this
+    # has its chunks narrowed to the resolved anchor's own paper(s), so
+    # RELEVANT TEXT CHUNKS doesn't pull in noise from whatever the original
+    # unscoped global chunk search happened to match (see
+    # graph_retriever._scope_chunks_to_anchor). Identical to `seeds` for
+    # every non-enumerative query.
+    seeds = plan.seeds
+    # Enumerative path is already the complete (safety-capped-only) edge
+    # set — no similarity-based top-k cut on top of it, that's the whole
+    # point (see graph_retriever.py's retrieve_exhaustive docstring).
+    # score_subgraph still runs, purely to order/dedupe for display.
+    top_k = len(subgraph.nodes) if plan.enumerative else body.top_k
+    ranked = score_subgraph(subgraph, seeds, query=body.query, top_k=top_k)
     context = build_context(ranked, seeds)
     answer = await asyncio.to_thread(generate_graphrag_answer, body.query, context)
     citations = await _build_citations(db, ranked, seeds)
@@ -241,6 +256,8 @@ async def _query_graphrag_impl(body: QueryRequest, db: AsyncSession) -> QueryRes
             context_tokens=context.token_count,
             context_truncated=context.truncated,
             latency_ms=int((time.monotonic() - start) * 1000),
+            enumerative=plan.enumerative,
+            edges_available=plan.edges_available,
         ),
         warning=warning,
     )

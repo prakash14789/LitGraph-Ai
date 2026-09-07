@@ -37,10 +37,12 @@ nodes already admitted, which is exactly "take highest-confidence edges
 first" without needing a second Cypher round-trip.
 """
 
+import re
 from dataclasses import dataclass
 
 from src.config import settings
 from src.graph.connection import get_driver
+from src.services.retrieval.query_intent import classify_intent
 from src.services.retrieval.vector_retriever import SeedResult
 
 # The only relationship types graph_writer.py/pipeline.py ever actually
@@ -101,6 +103,15 @@ class Subgraph:
     edges: list[GraphEdge]
     seed_ids: list[str]  # resolved elementIds actually used to seed the traversal — RETRIEVAL-003
     # needs these back (as its BFS distance-0 anchors) without re-running the paper_id lookup itself
+    # Enumerative-query fields (retrieve_exhaustive) — defaulted so every
+    # existing Subgraph(...) construction site (all keyword-args already)
+    # stays valid untouched. complete=False only when an exhaustive
+    # traversal's own safety cap (_EXHAUSTIVE_CAP) actually had to trim
+    # results; total_available then carries the true edge count so a
+    # caller can report "showing N of total" instead of silently dropping
+    # the rest — see this module's retrieve_exhaustive docstring.
+    complete: bool = True
+    total_available: int | None = None
 
 
 async def retrieve_subgraph(
@@ -148,6 +159,255 @@ async def retrieve_subgraph(
     if collection_id is not None:
         subgraph = _filter_by_collection(subgraph, collection_id)
     return _cap_nodes(subgraph, max_nodes)
+
+
+# --- Enumerative/completeness queries (see query_intent.py's own docstring
+# for the root cause this branch exists to fix) -----------------------------
+
+_EXHAUSTIVE_CAP = 200  # same order as _MAX_NODES above — a real paper's own
+# direct edges essentially never approach this (the live DeBERTa case that
+# motivated this had 7). Reported honestly via Subgraph.complete/
+# total_available if a query ever does hit it, never silently dropped —
+# that silent drop is exactly the bug this function replaces.
+
+# Paper/Method/Dataset only — an enumerative query's anchor is a paper or a
+# named method/dataset, never a single Author or Claim sentence.
+_ANCHOR_FULLTEXT_INDEXES = ["paper_search", "method_search", "dataset_search"]
+
+# ponytail: capitalized/acronym-shaped tokens as fulltext search terms, not
+# real NER. Good enough for this domain — paper/method/dataset names here
+# are essentially always capitalized ("DeBERTa", "BERT", "GPT-2", "T5") —
+# and side-steps two real problems a raw natural-language query would hit:
+# Lucene's default query parser choking on punctuation ("DeBERTa's"), and
+# short proper nouns scoring poorly by design against a full-sentence query
+# under fulltext relevance the same way they do under cosine similarity
+# (see query_intent.py's docstring for that live measurement). Revisit if a
+# lowercase-named entity ever needs enumerative support.
+_ANCHOR_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-]{1,}")
+_ANCHOR_STOPWORDS = {
+    "what",
+    "which",
+    "how",
+    "many",
+    "does",
+    "do",
+    "is",
+    "are",
+    "the",
+    "a",
+    "an",
+    "of",
+    "in",
+    "on",
+    "for",
+    "that",
+    "this",
+    "list",
+    "all",
+    "every",
+    "enumerate",
+    "use",
+    "uses",
+    "used",
+    "paper",
+    "papers",
+    "and",
+    "or",
+    "to",
+    "from",
+    "with",
+}
+
+
+def _fulltext_terms(query: str) -> str:
+    tokens = [t for t in _ANCHOR_TOKEN_RE.findall(query) if t.lower() not in _ANCHOR_STOPWORDS]
+    return " OR ".join(tokens) if tokens else query
+
+
+async def resolve_anchor_entities(query: str) -> list[str]:
+    """Fulltext name match — same db.index.fulltext.queryNodes mechanism
+    GET /graph/search already uses (src/api/routes/graph.py) — to find the
+    specific node an enumerative query names, e.g. "DeBERTa" in "what
+    methods does DeBERTa use" should resolve deterministically to the
+    DeBERTa Paper node. Literal term matching, not embedding cosine
+    similarity: see query_intent.py's docstring for why the latter is the
+    wrong tool for a short proper noun.
+
+    Paper index checked first, not highest-score-wins-across-all-indexes:
+    live finding building this — "DeBERTa" fulltext-matches BOTH the Paper
+    node AND a same-named Method node (the paper's own eponymous
+    technique, a real and unremarkable extraction artifact), and Lucene
+    scores the Method match *higher* (a near-exact match on a two-word
+    document outscores the same term inside a long title). Taking the raw
+    max picked the Method node — which has zero of its own outgoing
+    USES_METHOD/EVALUATES_ON/etc. edges, since every relation type here
+    except EXTENDS/OUTPERFORMS/DISTILLED_FROM always sources *from* a
+    Paper (context_builder.py's own docstring: "Paper is always the
+    source per relation_extractor.py's prompt contract") — the exhaustive
+    traversal then correctly found nothing to traverse. Paper is the
+    right default anchor for this domain's enumerative questions; method_/
+    dataset_search are the fallback only when no paper matches at all.
+
+    Returns at most one anchor — good enough for "what does X use" shaped
+    questions; a genuinely multi-anchor enumerative question ("what do
+    BERT and RoBERTa have in common") isn't attempted here and falls back
+    to the existing top-k path (see retrieve_subgraph_for_query)."""
+    terms = _fulltext_terms(query)
+    driver = get_driver()
+    async with driver.session() as session:
+        for (
+            index
+        ) in _ANCHOR_FULLTEXT_INDEXES:  # ["paper_search", "method_search", "dataset_search"]
+            result = await session.run(
+                "CALL db.index.fulltext.queryNodes($index_name, $q) YIELD node, score "
+                "RETURN elementId(node) AS id, score ORDER BY score DESC LIMIT 1",
+                index_name=index,
+                q=terms,
+            )
+            row = await result.single()
+            if row:
+                return [row["id"]]
+    return []
+
+
+_EXHAUSTIVE_TRAVERSE = """
+MATCH (anchor)-[rel{type_filter}]-(n)
+WHERE elementId(anchor) IN $anchor_ids
+WITH DISTINCT rel, startNode(rel) AS a, endNode(rel) AS b
+RETURN elementId(a) AS a_id, labels(a) AS a_labels, properties(a) AS a_props,
+       elementId(b) AS b_id, labels(b) AS b_labels, properties(b) AS b_props,
+       type(rel) AS rel_type, properties(rel) AS rel_props
+ORDER BY coalesce(rel.confidence, 0.0) DESC
+LIMIT $cap
+"""
+_EXHAUSTIVE_COUNT = """
+MATCH (anchor)-[rel{type_filter}]-(n)
+WHERE elementId(anchor) IN $anchor_ids
+RETURN count(rel) AS total
+"""
+
+
+async def retrieve_exhaustive(
+    anchor_ids: list[str],
+    relation_types: list[str] | None,
+    collection_id: str | None = None,
+    cap: int = _EXHAUSTIVE_CAP,
+) -> Subgraph:
+    """The enumerative-query counterpart to retrieve_subgraph: every direct
+    edge of the given type(s) from the anchor node(s), full stop — no
+    similarity ranking, no top-k cut. Only capped for genuine safety
+    (a pathological anchor with thousands of edges), and that cap is
+    reported via Subgraph.complete/total_available rather than silently
+    applied, per this module's own docstring on why silent truncation is
+    exactly the bug being fixed here."""
+    type_filter = ""
+    if relation_types is not None:
+        valid_types = _KNOWN_REL_TYPES & set(relation_types)
+        if not valid_types:
+            return Subgraph(nodes=[], edges=[], seed_ids=anchor_ids)
+        type_filter = ":" + "|".join(sorted(valid_types))
+
+    driver = get_driver()
+    async with driver.session() as session:
+        count_result = await session.run(
+            _EXHAUSTIVE_COUNT.format(type_filter=type_filter), anchor_ids=anchor_ids
+        )
+        count_row = await count_result.single()
+        total = count_row["total"] if count_row else 0
+
+        result = await session.run(
+            _EXHAUSTIVE_TRAVERSE.format(type_filter=type_filter), anchor_ids=anchor_ids, cap=cap
+        )
+        rows = [record async for record in result]
+
+    subgraph = _build_subgraph(rows, None, anchor_ids)
+    if collection_id is not None:
+        subgraph = _filter_by_collection(subgraph, collection_id)
+    subgraph.complete = total <= cap
+    subgraph.total_available = total if not subgraph.complete else None
+    return subgraph
+
+
+@dataclass
+class RetrievalPlan:
+    subgraph: Subgraph
+    # Possibly narrower than the `seeds` passed in — see
+    # _scope_chunks_to_anchor. Callers should use THIS, not their own
+    # original seeds, for the downstream score_subgraph/build_context calls.
+    seeds: SeedResult
+    enumerative: bool  # True only when the exhaustive path was actually taken
+    edges_available: int | None  # true total when the exhaustive cap was hit
+
+
+async def retrieve_subgraph_for_query(
+    query: str,
+    seeds: SeedResult,
+    hops: int | None = None,
+    collection_id: str | None = None,
+) -> RetrievalPlan:
+    """One shared entry point for both callers of the retrieval pipeline
+    (api/routes/query.py's _query_graphrag_impl, services/agent/tools.py's
+    search_knowledge_graph) — classifies intent once and branches, so the
+    enumerative fix lives in exactly one place rather than being
+    copy-pasted into both callers. Falls back to the existing top-k
+    traversal whenever the enumerative path can't resolve a confident
+    anchor (query_intent didn't fire, or resolve_anchor_entities found
+    nothing) — every non-matching query is byte-for-byte the prior
+    behavior, unchanged."""
+    intent = classify_intent(query)
+    if intent.enumerative:
+        anchor_ids = await resolve_anchor_entities(query)
+        if anchor_ids:
+            subgraph = await retrieve_exhaustive(
+                anchor_ids, intent.relation_types, collection_id=collection_id
+            )
+            return RetrievalPlan(
+                subgraph=subgraph,
+                seeds=_scope_chunks_to_anchor(seeds, subgraph),
+                enumerative=True,
+                edges_available=subgraph.total_available,
+            )
+
+    subgraph = await retrieve_subgraph(seeds, hops=hops, collection_id=collection_id)
+    return RetrievalPlan(subgraph=subgraph, seeds=seeds, enumerative=False, edges_available=None)
+
+
+def _scope_chunks_to_anchor(seeds: SeedResult, subgraph: Subgraph) -> SeedResult:
+    """Audit finding: the exhaustive path's ENTITIES/RELATIONSHIPS sections
+    are correctly scoped to the resolved anchor, but RELEVANT TEXT CHUNKS
+    still came from the original *unscoped* global chunk search — live
+    example, DeBERTa's USES_METHOD question pulled in chunks from CKD-
+    classification and N-BEATS papers as pure noise alongside the now-
+    complete edge list. Filters seeds.chunks down to whichever paper_id(s)
+    actually appear as Paper nodes in the exhaustive subgraph — no new
+    Qdrant query, reuses what retrieve_seeds() already fetched.
+
+    Deliberately keyed on "every Paper node present in the subgraph", not
+    "the anchor's own paper_id": the anchor itself isn't always a Paper —
+    resolve_anchor_entities() falls back to method_/dataset_search, so
+    "which papers use BERT?" anchors on the BERT *Method* node, and the
+    subgraph then legitimately contains every Paper connected to it via
+    USES_METHOD. Scoping to "the anchor's paper_id" would have silently
+    zeroed out chunks entirely for that shape (the anchor has none) or,
+    worse, wrongly narrowed a genuinely cross-paper question to one paper.
+    Scoping to every represented Paper node handles both shapes correctly
+    without special-casing which kind of node the anchor turned out to be.
+
+    Falls back to the original unscoped chunk list if no Paper node is
+    present or filtering would leave zero chunks — some grounding beats
+    none for what is only ever supplementary to the already-complete
+    ENTITIES/RELATIONSHIPS sections for this query shape."""
+    anchor_paper_ids = {
+        n.properties.get("paper_id")
+        for n in subgraph.nodes
+        if "Paper" in n.labels and n.properties.get("paper_id")
+    }
+    if not anchor_paper_ids:
+        return seeds
+    scoped_chunks = [c for c in seeds.chunks if c.paper_id in anchor_paper_ids]
+    if not scoped_chunks:
+        return seeds
+    return SeedResult(entities=seeds.entities, chunks=scoped_chunks, paper_ids=seeds.paper_ids)
 
 
 async def resolve_collection_paper_seed_ids(collection_id: str) -> list[str]:

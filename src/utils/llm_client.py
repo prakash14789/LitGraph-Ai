@@ -42,7 +42,16 @@ _BASE_URLS = {
 # gets a harmless placeholder — its local server has no auth, but the
 # OpenAI SDK requires some non-empty api_key string.
 _API_KEYS = {
-    "gemini": [k for k in [settings.gemini_api_key, settings.gemini_api_key_fallback] if k],
+    "gemini": [
+        k
+        for k in [
+            settings.gemini_api_key,
+            settings.gemini_api_key_fallback,
+            settings.gemini_api_key_fallback_2,
+            settings.gemini_api_key_fallback_3,
+        ]
+        if k
+    ],
     "openai": [settings.openai_api_key],
     "anthropic": [settings.anthropic_api_key],
     "groq": [

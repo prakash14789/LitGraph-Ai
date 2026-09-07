@@ -85,6 +85,8 @@ async def query_agent(body: QueryRequest, db: AsyncSession = Depends(get_db)) ->
             context_tokens=result.context_tokens,
             context_truncated=result.context_truncated,
             latency_ms=int((time.monotonic() - start) * 1000),
+            enumerative=result.enumerative,
+            edges_available=result.edges_available,
         ),
         warning=warning,
     )
