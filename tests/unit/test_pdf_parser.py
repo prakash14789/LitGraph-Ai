@@ -303,7 +303,12 @@ def numbered_affiliation_pdf(tmp_path):
 def test_excludes_numbered_affiliation_tokens_from_authors(numbered_affiliation_pdf):
     result = parse_pdf(numbered_affiliation_pdf)
     assert result.ok
-    assert result.authors == ["Zhenzhong Lan1", "Mingda Chen2"]
+    # EXTRACT-QUALITY: trailing numbered-footnote markers are now stripped
+    # from author names too, not just symbol markers (∗§†‡) — same
+    # convention, extended (DeBERTa's real PDF: "Pengcheng He1" -> "Pengcheng
+    # He"). The affiliation-token exclusion this test is actually named for
+    # (dropping "1Google Research  2Toyota...") is unaffected.
+    assert result.authors == ["Zhenzhong Lan", "Mingda Chen"]
 
 
 def test_finds_sections(synthetic_pdf):

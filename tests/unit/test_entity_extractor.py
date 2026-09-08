@@ -158,6 +158,52 @@ async def test_retry_recovers_if_second_attempt_is_valid(mock_llm_client):
     assert result.methods[0].name == "GPT"
 
 
+async def test_keeps_described_dataset_grounded_by_evidence_text(mock_llm_client):
+    # EXTRACT-QUALITY Dataset asymmetry fix: a dataset with no proper name
+    # gets an invented canonical name that can never be a verbatim substring
+    # of the section (unlike a copied proper noun) — it must still survive
+    # via its evidence_text being a real quote from the section.
+    section = (
+        "To maximize the accuracy on the phrase analogy task, we increased "
+        "the amount of the training data by using a dataset with about 33 "
+        "billion words."
+    )
+    mock_llm_client.return_value = _response(
+        datasets=[
+            {
+                "name": "33-billion-word training corpus",
+                "domain": "NLP",
+                "confidence": 0.9,
+                "evidence_text": "we increased the amount of the training data by "
+                "using a dataset with about 33 billion words",
+            }
+        ]
+    )
+
+    result = extract_entities("method", section)
+    assert [d.name for d in result.datasets] == ["33-billion-word training corpus"]
+
+
+async def test_drops_dataset_with_ungrounded_name_and_evidence_text(mock_llm_client):
+    # A dataset whose name AND evidence_text are both absent from the given
+    # section (hallucinated, e.g. drawn from training-data recall of the
+    # paper rather than the text actually provided) is still dropped.
+    mock_llm_client.return_value = _response(
+        datasets=[
+            {
+                "name": "ImageNet",
+                "domain": "vision",
+                "confidence": 0.9,
+                "evidence_text": "the model was pretrained on ImageNet with over a "
+                "million labeled images",
+            }
+        ]
+    )
+
+    result = extract_entities("method", "We describe our word embedding training setup.")
+    assert result.datasets == []
+
+
 async def test_missing_optional_fields_do_not_crash(mock_llm_client):
     mock_llm_client.return_value = json.dumps({"methods": [{"name": "bare method"}]})
 

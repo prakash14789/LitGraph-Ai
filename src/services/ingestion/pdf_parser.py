@@ -5,6 +5,7 @@ into reading order, so section detection is just a header-line heuristic
 """
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 import fitz  # PyMuPDF
@@ -69,7 +70,7 @@ _NOISE_LINE_RE = re.compile(
     # noise regardless of whether it's self-contained on this line.
     r"|^\{"
     r"|.*@[\w.-]+\.\w+.*$"
-    r"|^\s*(university|department|institute|lab|google|microsoft|stanford|mit)\b"
+    r"|^\s*(university|college|department|institute|lab|google|microsoft|stanford|mit)\b"
     # A line that STARTS with a footnote marker followed by real text is an
     # affiliation footnote ("† Paul G. Allen School of...", "§ Facebook
     # AI") regardless of which institution it names — RoBERTa's real PDF
@@ -93,8 +94,10 @@ _MAX_AUTHOR_LINES = 12
 _MAX_PREAMBLE_SCAN_LINES = 40
 # Footnote/affiliation markers stuck directly against a name with no space
 # (e.g. "Yinhan Liu∗§", RoBERTa's real PDF) — trailing only, so a genuine
-# name character is never eaten.
-_FOOTNOTE_MARKER_RE = re.compile(r"[†‡∗\*§]+$")
+# name character is never eaten. Extended to trailing digits (DeBERTa's real
+# PDF: "Pengcheng He1", a numbered-affiliation superscript OCR'd as a plain
+# digit) — same marker convention as the symbol case, just numeric.
+_FOOTNOTE_MARKER_RE = re.compile(r"[\s†‡∗\*§\d]+$")
 # EVAL-002 live finding (ALBERT's real PDF): a numbered-affiliation key line
 # ("1Google Research  2Toyota Technological Institute at Chicago") survives
 # _NOISE_LINE_RE (that regex only matches an institution keyword at the very
@@ -108,9 +111,147 @@ _FOOTNOTE_MARKER_RE = re.compile(r"[†‡∗\*§]+$")
 # paper-independent signal, not a specific institution name.
 _AFFILIATION_TOKEN_RE = re.compile(
     r"^\d+[A-Za-z]"
-    r"|\b(university|department|institute|laboratory|corporation|technologies|technological)\b",
+    r"|\b(university|college|school|department|institute|laboratory|corporation|technologies|technological)\b",
     re.IGNORECASE,
 )
+
+# EXTRACT-QUALITY live finding: scanned/OCR'd journal reprints (Milgram
+# 1963, Burger 2009) broke "title = largest font on page 1" in two distinct
+# ways that have nothing to do with column order — (1) OCR occasionally
+# emits a garbled 2-4-character fragment at a wildly wrong (huge) estimated
+# font size, and (2) plain print typography can legitimately put a bigger
+# font than the title on the page (a drop-cap first letter of the body
+# text, in Burger's case 48pt vs the title's 22pt). Both got selected as
+# "the title" with nothing downstream to say "that's not a title" before it
+# was written to Postgres and fed the AUTHORED_BY author-list scan starting
+# right after it. This isn't two-column-order scrambling (Attention/
+# DeBERTa are multi-column-adjacent too and extract fine) — it's the
+# heuristic having zero floor on what counts as title-shaped text.
+_TITLE_BOILERPLATE_RE = re.compile(
+    r"\b(reprinted|copyright|all rights reserved|permission is granted|"
+    r"published (?:as|in)|proceedings of|issn\b|doi:)",
+    re.IGNORECASE,
+)
+# ponytail: two floors, not a real title-classifier. A pure letter-count
+# floor alone can't work — ALBERT's real PDF anchor line ("ALBERT: A LITE
+# BERT", 15 letters) and Milgram's real masthead fragment that must be
+# rejected ("College Division.", ALSO 15 letters) are the same length, so
+# no single character threshold separates them. Word count does: a real
+# title is essentially always >=3 words UNLESS it's short enough to also
+# clear a higher letter-count floor ("Replicating Milgram", 2 words, 18
+# letters — Burger's real PDF). Ceiling: a genuine 1-2-word title under 18
+# letters would still be missed and fall through to the next candidate;
+# revisit with a real layout/title classifier if that turns out to matter.
+_MIN_TITLE_WORDS = 3
+_MIN_TITLE_ALPHA_CHARS_SHORT = 18
+# Ceiling on the MERGED multi-line title (not just one candidate line) —
+# same 300-char budget _looks_like_title enforces on a single line, applied
+# to the running total so a runaway merge (see below) can't blow past it a
+# little at a time. A real title basically never needs this many lines.
+_MAX_TITLE_ALPHA_CHARS = 300
+# A real title essentially never wraps to more than ~3 physical lines even
+# when merging is generous — Asch's real PDF (near-zero font-size variation
+# between title/byline/section-header, see below) merged straight through
+# the byline, affiliation, and into a section header before either the size
+# ratio or the char-length cap ever fired. Burger's and DeBERTa's real
+# 2-line titles need exactly 1 continuation line each, well under this.
+_MAX_TITLE_CONTINUATION_LINES = 3
+# How far a continuation line's font size may drop from the anchor title
+# line's and still count as "still the title, just smaller on this wrapped
+# line" (multi-size 2-line titles, e.g. Burger's real PDF: "Replicating
+# Milgram" at 22pt then "Would People Still Obey Today?" at 16pt, ratio
+# ≈0.73). Must stay above every real title/byline ratio seen (Attention/
+# DeBERTa's real PDFs: byline at ~0.58x the title) or the byline merges
+# into the title and "authors" scanning starts one line too late and finds
+# nothing — tests/unit/test_pdf_parser.py's synthetic fixtures use an
+# 11pt/18pt ≈0.61 title/byline ratio, which pins the floor this needs to
+# clear.
+_TITLE_CONTINUATION_SIZE_RATIO = 0.65
+
+
+def _looks_like_title(text: str) -> bool:
+    """General floor for "is this plausibly a paper title", not a real NLP
+    classifier — rejects the shapes that actually broke (OCR noise, drop
+    caps, copyright/venue boilerplate), not an exhaustive title grammar."""
+    text = text.strip()
+    if not text or len(text) > 300:
+        return False
+    first_alpha = next((c for c in text if c.isalpha()), None)
+    if first_alpha is None or not first_alpha.isupper():
+        return False
+    if _TITLE_BOILERPLATE_RE.search(text):
+        return False
+    alpha_chars = sum(c.isalpha() for c in text)
+    # Mostly digits/punctuation (a volume/issue stamp: "Whole No. 416,
+    # 1956", Asch's real PDF) can still rack up >=3 whitespace tokens
+    # without being title-shaped at all — the word-count floor below only
+    # means something once this content-quality gate has already passed.
+    if alpha_chars / len(text) <= 0.5:
+        return False
+    if len(text.split()) >= _MIN_TITLE_WORDS:
+        return True
+    return alpha_chars >= _MIN_TITLE_ALPHA_CHARS_SHORT
+
+
+# Author-name validation mirrors the title one: cheap shape checks aimed at
+# the concrete garbage this pipeline actually produced (copyright-notice
+# fragments, sentence clauses split on commas), not real name parsing.
+_AUTHOR_BOILERPLATE_WORDS = {
+    "copyright",
+    "reserved",
+    "reprinted",
+    "journal",
+    "rights",
+    "vol",
+    "no",
+    "association",
+    "inc",
+    "issn",
+    "doi",
+    "publisher",
+    "press",
+}
+# A real name's non-first words are occasionally short lowercase particles
+# ("van", "der", "de", "la") — anything lowercase and LONGER than that is
+# far more likely a stray word from a sentence fragment ("obedience they
+# were") than part of a name.
+_MAX_LOWERCASE_PARTICLE_LEN = 3
+
+
+def _looks_like_author_name(text: str) -> bool:
+    text = text.strip()
+    if not text or len(text) > 60:
+        return False
+    if any(ch.isdigit() for ch in text):
+        return False
+    words = text.split()
+    if not words or not words[0][0].isalpha() or not words[0][0].isupper():
+        return False
+    for word in words[1:]:
+        core = word.strip(".,'-")
+        if core.islower() and len(core) > _MAX_LOWERCASE_PARTICLE_LEN:
+            return False
+    low_words = {w.lower().strip(".,") for w in words}
+    if low_words & _AUTHOR_BOILERPLATE_WORDS:
+        return False
+    return sum(c.isalpha() for c in text) >= 2
+
+
+def _drop_repeated_entries(authors: list[str]) -> list[str]:
+    """EXTRACT-QUALITY live finding (word2vec's real PDF, arXiv:1310.4546):
+    a per-author interleaved byline block ("Tomas Mikolov / Google Inc. /
+    Mountain View / mikolov@google.com", repeated once per author, same
+    layout _NOISE_LINE_RE's per-author-block comment already documents for
+    ELECTRA) can leak a bare city name past every check above — no digits,
+    no institution keyword, no email, genuinely Title Case and name-shaped
+    on its own. What gives it away is cross-entry, not visible looking at
+    one string alone: it recurs once per author, identically, and real
+    co-authors essentially never share the exact same full name string.
+    Ceiling: two genuinely different people who happen to share a name
+    (rare) would both get dropped here — an acceptable trade against
+    silently writing "Mountain View" into the graph as a person 5 times."""
+    counts = Counter(authors)
+    return [a for a in authors if counts[a] == 1]
 
 
 @dataclass
@@ -228,8 +369,10 @@ def _clean_ref_entries(entries: list[str]) -> list[str]:
 
 def _extract_metadata(doc: fitz.Document) -> tuple[str | None, list[str] | None]:
     """Best-effort only (per ticket: 'authors if detectable') — title is the
-    largest text span on page 1; authors is whatever non-blank line follows
-    it before "abstract". No name parsing, just raw candidate strings."""
+    largest text span on page 1 that survives _looks_like_title (not just
+    the single largest, see its docstring); authors is whatever non-blank,
+    name-shaped line follows it before "abstract". No real name parsing,
+    just validated candidate strings."""
     if doc.page_count == 0:
         return None, None
     first_page = doc[0]
@@ -246,17 +389,67 @@ def _extract_metadata(doc: fitz.Document) -> tuple[str | None, list[str] | None]
     if not lines:
         return None, None
 
-    max_size = max(line["size"] for line in lines)
-    start = next(i for i, line in enumerate(lines) if line["size"] >= max_size - 0.5)
+    # Walk candidates largest-font-first (stable sort keeps original reading
+    # order among ties) and take the first one that actually looks like a
+    # title — NOT just the single largest span. See _looks_like_title's
+    # docstring for why the naive "largest font wins" version breaks.
+    by_size = sorted(range(len(lines)), key=lambda i: -lines[i]["size"])
+    start = next((i for i in by_size if _looks_like_title(lines[i]["text"])), None)
 
-    # Titles often wrap across 2+ lines at the same font size — merge the
-    # whole contiguous run, not just the first line, or a two-line title
-    # loses its second half (and the second half gets mistaken for authors).
-    title_lines = []
-    for line in lines[start:]:
-        if line["size"] < max_size - 0.5:
-            break
-        title_lines.append(line["text"])
+    # Titles often wrap across 2+ lines, sometimes at a smaller font on the
+    # wrapped line (Burger's real PDF: "Replicating Milgram" at 22pt, then
+    # "Would People Still Obey Today?" at 16pt) — merge the contiguous run
+    # following the anchor line while it's still comfortably title-sized and
+    # still looks like real text, not just an exact font-size match.
+    # EXTRACT-QUALITY live finding (Asch's real PDF, a badly-scanned 1956
+    # journal reprint): OCR font-size estimates on a rough scan can end up
+    # nearly uniform across the WHOLE first page — title, byline, intro
+    # paragraph, even a footnote — so the ratio/alpha-ratio checks above
+    # never see a size or shape drop and the merge runs away, swallowing
+    # everything up to the page's actual noise floor into "the title" (and
+    # then finding no author line left to scan, since it got eaten too).
+    # A real title is short; cap both how much text and how many lines this
+    # can merge in, same spirit as _looks_like_title's own length ceiling.
+    title_lines: list[str] = []
+    if start is not None:
+        anchor_size = lines[start]["size"]
+        title_lines.append(lines[start]["text"])
+        merged_chars = len(lines[start]["text"])
+        for line in lines[start + 1 : start + _MAX_TITLE_CONTINUATION_LINES]:
+            if line["size"] < anchor_size * _TITLE_CONTINUATION_SIZE_RATIO:
+                break
+            letters = sum(c.isalpha() for c in line["text"])
+            if letters == 0 or letters / len(line["text"]) <= 0.5:
+                break
+            if merged_chars + len(line["text"]) > _MAX_TITLE_ALPHA_CHARS:
+                break
+            # A section header is unambiguously recognizable by shape
+            # regardless of font size (reusing the same check _split_sections
+            # uses) — Asch's real PDF runs the merge straight into "I.
+            # Introduction" with no size cue to stop it otherwise. Tried
+            # also stopping on "looks like an author name" here first, but
+            # that shape is indistinguishable from a Title Case title
+            # continuation (DeBERTa's "ENTANGLED ATTENTION", Burger's "Would
+            # People Still Obey Today?" both got wrongly cut — confirmed by
+            # running the real-file check, not just reasoned through).
+            if _HEADER_RE.match(line["text"]):
+                break
+            # GPT-2's real PDF live finding: its byline ("Alec Radford * 1
+            # Jeffrey Wu * 1 Rewon Child 1 ...", one run-on line, footnote
+            # digit after every name) sits at 0.69x the title's size — a
+            # ratio that lands *between* two real documents' legitimate
+            # values (Attention/DeBERTa's real bylines at 0.58x, must
+            # reject; Burger's real 2nd title line at 0.73x, must accept),
+            # too narrow a gap for a size threshold to reliably separate.
+            # A bare digit is the actual tell: it's a footnote/affiliation
+            # marker in a byline, and essentially never appears in real
+            # title text (same signal _looks_like_author_name's digit
+            # check already uses, applied here to stop a merge rather than
+            # validate a candidate).
+            if any(ch.isdigit() for ch in line["text"]):
+                break
+            title_lines.append(line["text"])
+            merged_chars += len(line["text"])
     title = " ".join(title_lines).strip() or None
 
     # Multi-line byline collection: a single line was capturing only the
@@ -280,7 +473,11 @@ def _extract_metadata(doc: fitz.Document) -> tuple[str | None, list[str] | None]
             if not text:
                 continue
             low = text.lower()
-            if "abstract" in low:
+            # "abstract" heading covers the common case; a section header
+            # with no "Abstract" on the page at all (Asch's real PDF goes
+            # straight from byline to "I. Introduction") is just as reliable
+            # a signal that the preamble/byline region has ended.
+            if "abstract" in low or _HEADER_RE.match(text):
                 break
             scanned += 1
             if scanned > _MAX_PREAMBLE_SCAN_LINES:
@@ -298,13 +495,22 @@ def _extract_metadata(doc: fitz.Document) -> tuple[str | None, list[str] | None]
             # to split back on. A line that itself lists several
             # comma-separated names (the older shared-byline layout) still
             # splits correctly since the split happens on that line alone.
+            # Trailing footnote/affiliation markers (∗§†‡ etc., or a bare
+            # digit — DeBERTa's real PDF: "Pengcheng He1") sit directly
+            # against the name with no space, so strip those before
+            # validating shape — otherwise a real name with a footnote
+            # marker reads as "contains a digit" and gets rejected below
+            # right alongside the copyright/sentence-fragment garbage this
+            # check exists to catch (see _looks_like_author_name).
             authors = []
             for line_text in author_lines:
-                authors.extend(
-                    a.strip()
-                    for a in re.split(r",| and ", line_text)
-                    if a.strip() and not _AFFILIATION_TOKEN_RE.search(a.strip())
-                )
+                for raw in re.split(r",| and ", line_text):
+                    candidate = _FOOTNOTE_MARKER_RE.sub("", raw.strip()).strip()
+                    if not candidate or _AFFILIATION_TOKEN_RE.search(candidate):
+                        continue
+                    if not _looks_like_author_name(candidate):
+                        continue
+                    authors.append(candidate)
             # Live finding (BERT's real PDF): some bylines have no comma/
             # "and" separator at all ("Jacob Devlin Ming-Wei Chang Kenton
             # Lee Kristina Toutanova" as one run-on line) — the split above
@@ -312,12 +518,10 @@ def _extract_metadata(doc: fitz.Document) -> tuple[str | None, list[str] | None]
             # happened (len == 1) and it's implausibly long for one person's
             # name, so a genuine short comma-less byline is left alone.
             if len(authors) == 1 and len(authors[0].split()) > 4:
-                authors = _split_comma_less_names(authors[0])
-            # Trailing footnote/affiliation markers (∗§†‡ etc.) sit directly
-            # against the name with no space (e.g. "Yinhan Liu∗§", RoBERTa's
-            # real PDF) — strip them so the stored name is just the name.
-            authors = [_FOOTNOTE_MARKER_RE.sub("", a).strip() for a in authors]
-            authors = [a for a in authors if a]
+                authors = [
+                    a for a in _split_comma_less_names(authors[0]) if _looks_like_author_name(a)
+                ]
+            authors = _drop_repeated_entries(authors)
     return title, authors
 
 

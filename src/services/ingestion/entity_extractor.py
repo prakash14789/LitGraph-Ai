@@ -37,6 +37,24 @@ _CLAIM_TYPES = {"RESULT", "HYPOTHESIS", "LIMITATION", "FUTURE_WORK"}
 # check (fine for entity names) would false-positive on every real claim.
 _CLAIM_GROUNDING_THRESHOLD = 40.0
 
+# EXTRACT-QUALITY (Dataset asymmetry fix) live finding: a described-but-
+# unnamed dataset ("a dataset with about 33 billion words") forces the LLM
+# to invent its own descriptive name, which can never be a verbatim
+# substring of the source text the way a copied proper noun ("Google News
+# corpus") naturally is — the exact-match check in _is_grounded_name was
+# unconditionally dropping 100% of these, confirmed live (see the paper this
+# fix was built against). Same evidence_text + fuzz.partial_ratio pattern
+# already used for claims/INTRODUCES grounding, applied to the *evidence
+# sentence*, not the invented name — a real verbatim quote scores ~100
+# against its own source section, while a hallucinated quote measured live
+# tops out around 57 (genuinely different sentences share some incidental
+# character overlap but not this much). 70 sits well clear of that
+# false-positive ceiling while still passing real, if lightly-punctuated,
+# quotes. Methods are NOT given this fallback — FIX-7's exact-match stays
+# their only check, since a fuzzy match would also let real OCR/symbol-merge
+# garbage ("JXLNet") through, defeating the reason that check exists.
+_DATASET_EVIDENCE_GROUNDING_THRESHOLD = 70.0
+
 
 @dataclass
 class ExtractedMethod:
@@ -51,6 +69,7 @@ class ExtractedDataset:
     name: str
     domain: str
     confidence: float
+    evidence_text: str = ""
 
 
 @dataclass
@@ -124,6 +143,37 @@ def _drop_ungrounded(items: list, name_of, section_text: str, section_name: str,
     return kept
 
 
+def _drop_ungrounded_datasets(
+    datasets: list[ExtractedDataset], section_text: str, section_name: str
+) -> list[ExtractedDataset]:
+    """Dataset-specific version of _drop_ungrounded's grounding check: a
+    proper-named dataset still needs its name to be an exact substring
+    (same as Method), but a described-but-unnamed dataset's invented name
+    never can be — so it also passes if its evidence_text is a close
+    (fuzzy) match to the section text instead. See
+    _DATASET_EVIDENCE_GROUNDING_THRESHOLD's comment for why evidence_text,
+    not name, is the right thing to fuzzy-match."""
+    kept = []
+    for d in datasets:
+        if _is_grounded_name(d.name, section_text):
+            kept.append(d)
+            continue
+        if d.evidence_text and (
+            fuzz.partial_ratio(d.evidence_text, section_text)
+            >= _DATASET_EVIDENCE_GROUNDING_THRESHOLD
+        ):
+            kept.append(d)
+            continue
+        logger.warning(
+            "entity_extractor.name_not_grounded",
+            section=section_name,
+            kind="Dataset",
+            name=d.name,
+            evidence_text=d.evidence_text[:200],
+        )
+    return kept
+
+
 def _to_extraction(data: dict, section_name: str, section_text: str) -> SectionExtraction:
     if not isinstance(data, dict):
         return SectionExtraction()
@@ -143,6 +193,7 @@ def _to_extraction(data: dict, section_name: str, section_text: str) -> SectionE
             name=str(d["name"]).strip(),
             domain=str(d.get("domain", "")).strip(),
             confidence=to_confidence(d.get("confidence")),
+            evidence_text=str(d.get("evidence_text", "")).strip(),
         )
         for d in data.get("datasets", [])
         if isinstance(d, dict) and d.get("name")
@@ -180,7 +231,7 @@ def _to_extraction(data: dict, section_name: str, section_text: str) -> SectionE
     # FIX-7: drop method/dataset names the LLM invented rather than copied
     # from the given text (OCR/symbol-merge garbage like "JXLNet").
     methods = _drop_ungrounded(methods, lambda m: m.name, section_text, section_name, "Method")
-    datasets = _drop_ungrounded(datasets, lambda d: d.name, section_text, section_name, "Dataset")
+    datasets = _drop_ungrounded_datasets(datasets, section_text, section_name)
 
     # FIX-8: drop claims that don't plausibly trace back to this section's
     # text at all — live incident: unrelated legal/political text ended up

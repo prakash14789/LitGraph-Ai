@@ -16,6 +16,7 @@ from src.api.schemas.papers import (
 )
 from src.graph.connection import get_driver
 from src.graph.queries import PAPER_SUBGRAPH
+from src.models.extraction_job import ExtractionJob
 from src.models.paper import Paper
 from src.repositories import paper_repository
 from src.services.papers.deletion import delete_paper as delete_paper_cascade
@@ -23,7 +24,7 @@ from src.services.papers.deletion import delete_paper as delete_paper_cascade
 router = APIRouter()
 
 
-def _list_item(paper: Paper) -> PaperListItem:
+def _list_item(paper: Paper, job: ExtractionJob | None = None) -> PaperListItem:
     return PaperListItem(
         id=paper.id,
         title=paper.title,
@@ -33,7 +34,20 @@ def _list_item(paper: Paper) -> PaperListItem:
         ingestion_status=paper.ingestion_status.value,
         collection_id=paper.collection_id,
         created_at=paper.created_at,
+        job_status=job.status.value if job else None,
+        job_error=job.error_message if job else None,
+        job_started_at=job.started_at if job else None,
     )
+
+
+async def _latest_job(db: AsyncSession, paper_id: uuid.UUID) -> ExtractionJob | None:
+    result = await db.execute(
+        select(ExtractionJob)
+        .where(ExtractionJob.paper_id == paper_id)
+        .order_by(ExtractionJob.created_at.desc())
+        .limit(1)
+    )
+    return result.scalars().first()
 
 
 @router.get("/papers", response_model=list[PaperListItem])
@@ -44,7 +58,22 @@ async def list_papers(
     if collection_id is not None:
         query = query.where(Paper.collection_id == collection_id)
     result = await db.execute(query)
-    return [_list_item(p) for p in result.scalars().all()]
+    papers = result.scalars().all()
+
+    # One extra query for every paper's *latest* job, bounded to this page's
+    # paper ids (not a full extraction_jobs scan) — a paper can have more
+    # than one job row after a retry, and only the latest one is "what's
+    # happening now".
+    jobs_result = await db.execute(
+        select(ExtractionJob)
+        .where(ExtractionJob.paper_id.in_([p.id for p in papers]))
+        .order_by(ExtractionJob.created_at.desc())
+    )
+    latest_job_by_paper: dict[uuid.UUID, ExtractionJob] = {}
+    for job in jobs_result.scalars().all():
+        latest_job_by_paper.setdefault(job.paper_id, job)  # desc order -> first seen wins
+
+    return [_list_item(p, latest_job_by_paper.get(p.id)) for p in papers]
 
 
 @router.get("/papers/{paper_id}", response_model=PaperDetail)
@@ -52,6 +81,7 @@ async def get_paper(paper_id: uuid.UUID, db: AsyncSession = Depends(get_db)) -> 
     paper = await paper_repository.get_by_id(db, paper_id)
     if paper is None:
         raise HTTPException(404, "paper not found")
+    job = await _latest_job(db, paper_id)
 
     entities: dict[str, PaperEntity] = {}
     relationships: list[PaperRelationship] = []
@@ -72,7 +102,7 @@ async def get_paper(paper_id: uuid.UUID, db: AsyncSession = Depends(get_db)) -> 
             )
 
     return PaperDetail(
-        **_list_item(paper).model_dump(),
+        **_list_item(paper, job).model_dump(),
         abstract=paper.abstract,
         doi=paper.doi,
         arxiv_id=paper.arxiv_id,

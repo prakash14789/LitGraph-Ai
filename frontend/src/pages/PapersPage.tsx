@@ -17,7 +17,7 @@ import { PaperDetailModal } from "@/components/PaperDetailModal";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { litgraphApi } from "@/services/api";
-import type { Collection, IngestionStatus, Paper } from "@/types";
+import type { Collection, IngestionStatus, JobStage, Paper } from "@/types";
 
 const STATUS_META: Record<
   IngestionStatus,
@@ -28,6 +28,34 @@ const STATUS_META: Record<
   completed: { label: "Done", icon: CheckCircle2, className: "text-emerald-600" },
   failed: { label: "Failed", icon: XCircle, className: "text-destructive" },
 };
+
+// Mirrors the pipeline order in src/services/ingestion/pipeline.py — `step`
+// is this stage's position for the "stage 3 of 7" progress label, out of the
+// 7 stages a paper actually passes through end to end (queued/completed/
+// failed aren't pipeline work, so they don't get a step).
+const JOB_STAGE_META: Record<JobStage, { label: string; step: number | null }> = {
+  queued: { label: "Queued", step: null },
+  parsing: { label: "Parsing PDF", step: 1 },
+  chunking: { label: "Chunking text", step: 2 },
+  embedding: { label: "Embedding chunks", step: 3 },
+  extracting_entities: { label: "Extracting entities", step: 4 },
+  extracting_relations: { label: "Extracting relations", step: 5 },
+  resolving_entities: { label: "Resolving entities", step: 6 },
+  writing_graph: { label: "Writing graph", step: 7 },
+  completed: { label: "Done", step: null },
+  failed: { label: "Failed", step: null },
+};
+const TOTAL_JOB_STEPS = 7;
+
+// No historical per-stage timing is tracked anywhere, so a numeric ETA would
+// just be a made-up number — elapsed time is the honest signal we actually
+// have.
+function formatElapsed(startedAt: string): string {
+  const seconds = Math.max(0, Math.floor((Date.now() - new Date(startedAt).getTime()) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m ${seconds % 60}s`;
+}
 
 export function PapersPage() {
   const queryClient = useQueryClient();
@@ -49,10 +77,11 @@ export function PapersPage() {
   const papersQuery = useQuery({
     queryKey: ["papers", activeCollectionId],
     queryFn: () => litgraphApi.getPapers(activeCollectionId || undefined).then((r) => r.data),
-    // Re-lists (rather than polling GET /ingest/status/{job_id}) while
-    // anything is still ingesting — satisfies the "poll status, auto-update"
-    // AC without tracking job_id client-side, which a page refresh loses
-    // anyway since GET /papers doesn't return it.
+    // Re-lists (rather than polling GET /ingest/status/{job_id} per paper)
+    // while anything is still ingesting — GET /papers now embeds each
+    // paper's latest job (stage, error) directly, so one poll covers every
+    // in-flight paper and survives a page refresh with no client-side
+    // job_id tracking needed.
     refetchInterval: (query) =>
       query.state.data?.some(
         (p) => p.ingestion_status === "pending" || p.ingestion_status === "processing"
@@ -389,12 +418,37 @@ function PaperCard({
           {paper.authors.join(", ") || "Unknown authors"}
           {paper.year ? ` · ${paper.year}` : ""}
         </p>
+        {paper.ingestion_status === "processing" && paper.job_status && (
+          <div className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+            <span>
+              {JOB_STAGE_META[paper.job_status].label}
+              {JOB_STAGE_META[paper.job_status].step &&
+                ` (${JOB_STAGE_META[paper.job_status].step}/${TOTAL_JOB_STEPS})`}
+            </span>
+            {paper.job_started_at && <span>· {formatElapsed(paper.job_started_at)}</span>}
+          </div>
+        )}
         {paper.ingestion_status === "processing" && (
           <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-muted">
-            {/* No real percentage from the backend at list granularity —
-                honest indeterminate pulse instead of a fake progress %. */}
-            <div className="h-full w-1/3 animate-pulse rounded-full bg-primary" />
+            <div
+              className="h-full rounded-full bg-primary transition-all"
+              style={{
+                width: paper.job_status
+                  ? `${((JOB_STAGE_META[paper.job_status].step ?? 0) / TOTAL_JOB_STEPS) * 100}%`
+                  : "10%",
+              }}
+            />
           </div>
+        )}
+        {/* job_status can be "failed" while ingestion_status is still
+            "completed" — parse/chunk/embed succeeded (paper is queryable
+            via vanilla RAG) but graph extraction failed separately; see
+            pipeline.py's module docstring. Surface it either way. */}
+        {paper.job_status === "failed" && paper.job_error && (
+          <p className="mt-1 truncate text-xs text-destructive" title={paper.job_error}>
+            {paper.ingestion_status === "completed" ? "Graph extraction failed: " : ""}
+            {paper.job_error}
+          </p>
         )}
       </div>
 

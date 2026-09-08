@@ -13,6 +13,7 @@ import pytest
 from src.services.ingestion import pipeline
 from src.services.ingestion.entity_extractor import (
     ExtractedClaim,
+    ExtractedDataset,
     ExtractedMethod,
     SectionExtraction,
 )
@@ -20,6 +21,7 @@ from src.services.ingestion.entity_resolver import ResolutionResult
 from src.services.ingestion.pipeline import (
     _MAX_SECTION_CHARS,
     _TARGET_TYPE_BY_REL,
+    _check_dataset_coverage,
     _dedupe_claims,
     _drop_conflicting_trained_on,
     _drop_non_content_sections,
@@ -79,6 +81,39 @@ def test_exclude_own_name_candidates_drops_matching_names():
 def test_exclude_own_name_candidates_keeps_all_when_no_overlap():
     candidates = [("Transformer", "Method"), ("SQuAD", "Dataset")]
     assert _exclude_own_name_candidates(candidates, {"electra"}) == candidates
+
+
+# --- EXTRACT-QUALITY Step 6: dataset-coverage observability backstop
+
+
+def test_check_dataset_coverage_warns_on_zero_datasets_with_hint_text():
+    sections = {"method": "we trained on a dataset with about 33 billion words"}
+    extractions = {"method": SectionExtraction()}  # zero datasets extracted
+    with patch("src.services.ingestion.pipeline.logger") as mock_logger:
+        _check_dataset_coverage(sections, extractions, "paper-1")
+    mock_logger.warning.assert_called_once_with(
+        "pipeline.datasets_undetected", paper_id="paper-1", hint_sections=["method"]
+    )
+
+
+def test_check_dataset_coverage_silent_when_a_dataset_was_extracted():
+    sections = {"method": "we trained on a dataset with about 33 billion words"}
+    extractions = {
+        "method": SectionExtraction(
+            datasets=[ExtractedDataset(name="Corpus X", domain="NLP", confidence=0.9)]
+        )
+    }
+    with patch("src.services.ingestion.pipeline.logger") as mock_logger:
+        _check_dataset_coverage(sections, extractions, "paper-1")
+    mock_logger.warning.assert_not_called()
+
+
+def test_check_dataset_coverage_silent_when_no_hint_text():
+    sections = {"discussion": "participants completed the questionnaire in one session"}
+    extractions = {"discussion": SectionExtraction()}
+    with patch("src.services.ingestion.pipeline.logger") as mock_logger:
+        _check_dataset_coverage(sections, extractions, "paper-1")
+    mock_logger.warning.assert_not_called()
 
 
 def test_exclude_own_name_candidates_is_case_and_whitespace_insensitive():

@@ -145,6 +145,36 @@ _INTRODUCES_GROUNDING_THRESHOLD = 70.0
 # entirely rather than truncated-and-kept like real content sections.
 _NON_CONTENT_SECTIONS = {"references", "acknowledgments", "acknowledgements"}
 
+# EXTRACT-QUALITY (Dataset asymmetry fix) Step 6 — observability backstop.
+# Scans the paper's own section text, not just extracted Claims: the live
+# bug this guards against ("Distributed Representations...") never even put
+# its dataset-indicating language into a Claim (the claim that resulted was
+# a paraphrase — "the large amount of training data is crucial" — with the
+# actual "33 billion words"/"6B words" numbers nowhere in it), so a
+# claims-only scan would have missed the exact case this exists to catch.
+# Purely structural pattern match, same spirit as pipeline.title_undetected/
+# authors_undetected: doesn't fix anything or block the run, just turns a
+# silent gap into a visible log line for review — see entity_extractor.py's
+# _drop_ungrounded_datasets for the actual extraction-side fix.
+_DATASET_HINT_RE = re.compile(
+    r"\b\d[\d,.]*\s*(?:million|billion|thousand|words|tokens|examples|samples|sentences)\b"
+    r"|\b(?:corpus|corpora|dataset|datasets|data set|data sets|test set|training set|benchmark|training data)\b",
+    re.IGNORECASE,
+)
+
+
+def _check_dataset_coverage(
+    sections: dict[str, str], extractions: dict[str, SectionExtraction], paper_id: str
+) -> None:
+    if any(e.datasets for e in extractions.values()):
+        return
+    hint_sections = [name for name, text in sections.items() if _DATASET_HINT_RE.search(text)]
+    if hint_sections:
+        logger.warning(
+            "pipeline.datasets_undetected", paper_id=paper_id, hint_sections=hint_sections
+        )
+
+
 _MIN_CLAIM_WORDS = 5
 _CLAIM_TITLE_MATCH_THRESHOLD = 85.0
 _VERB_HINT_RE = re.compile(
@@ -198,6 +228,27 @@ async def run_pipeline(job_id: str) -> None:
             parsed = parse_pdf(paper.pdf_path)
             if not parsed.ok:
                 raise RuntimeError(f"PDF parse failed: {parsed.error}")
+
+            # EXTRACT-QUALITY safety net: pdf_parser's title/author heuristic
+            # now rejects anything that doesn't look like a real title/name
+            # (see _looks_like_title / _looks_like_author_name) rather than
+            # writing a confident-looking garbage guess — but "rejected
+            # everything, fell back to the upload filename" is itself worth
+            # surfacing, not just silently accepting. Doesn't fail the job
+            # (chunking/embedding are unaffected and the paper stays fully
+            # queryable) — just makes a since-fixed failure mode observable
+            # instead of only discoverable by manually inspecting the graph.
+            if parsed.title is None:
+                logger.warning(
+                    "pipeline.title_undetected",
+                    job_id=job_id,
+                    pdf_path=paper.pdf_path,
+                    fallback_title=paper.title,
+                )
+            if not parsed.authors:
+                logger.warning(
+                    "pipeline.authors_undetected", job_id=job_id, pdf_path=paper.pdf_path
+                )
 
             paper.title = parsed.title or paper.title
             paper.authors = parsed.authors or paper.authors
@@ -448,6 +499,7 @@ async def _write_graph(session: AsyncSession, job: ExtractionJob, paper: Paper) 
         extraction_cache.save(paper_id_str, name, "entities", asdict(extractions[name]))
     _drop_title_and_trivial_claims(extractions, paper.title)
     _dedupe_claims(extractions)
+    _check_dataset_coverage(sections, extractions, paper_id_str)
     entities_found = sum(
         len(e.methods) + len(e.datasets) + len(e.metrics) + len(e.claims)
         for e in extractions.values()

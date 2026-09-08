@@ -102,6 +102,19 @@ export interface ChatRecord {
 
 export type IngestionStatus = "pending" | "processing" | "completed" | "failed";
 
+// Mirrors src/models/extraction_job.py's JobStatus values.
+export type JobStage =
+  | "queued"
+  | "parsing"
+  | "chunking"
+  | "embedding"
+  | "extracting_entities"
+  | "extracting_relations"
+  | "resolving_entities"
+  | "writing_graph"
+  | "completed"
+  | "failed";
+
 // Mirrors src/api/schemas/papers.py's PaperListItem exactly.
 export interface Paper {
   id: string;
@@ -112,6 +125,9 @@ export interface Paper {
   ingestion_status: IngestionStatus;
   collection_id: string | null;
   created_at: string;
+  job_status: JobStage | null;
+  job_error: string | null;
+  job_started_at: string | null;
 }
 
 // Mirrors src/api/schemas/collections.py's CollectionResponse (POLISH-005 —

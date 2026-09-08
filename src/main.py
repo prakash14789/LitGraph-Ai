@@ -43,7 +43,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-install_error_handling(app)
 
 # POLISH-002: rate limiting (docs/03_SECURITY_ACCESS.md §5.1). Per-route
 # limits are declared with @limiter.limit(...) on the routes themselves;
@@ -51,6 +50,22 @@ install_error_handling(app)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(SlowAPIMiddleware)
+
+# install_error_handling's RequestIDMiddleware must be added AFTER
+# SlowAPIMiddleware (Starlette wraps most-recently-added middleware
+# OUTERMOST — see Starlette's build_middleware_stack) so it wraps AROUND
+# slowapi, not inside it. Live finding: slowapi's rate-limit check has no
+# error handling of its own for a broken storage backend — a Redis
+# connection hiccup (e.g. Upstash dropping an idle connection) raises
+# inside SlowAPIMiddleware, which mishandles ANY exception type as if it
+# were RateLimitExceeded and crashes with a secondary AttributeError. With
+# the old order that crash propagated straight past RequestIDMiddleware's
+# catch-all (added first = wrapped INNER) to Starlette's bare unstyled 500
+# ("Internal Server Error", no request_id, no log line) — every endpoint
+# behind rate limiting looked randomly broken with no diagnostic trail.
+# This doesn't fix slowapi's bug, just makes it fail as a normal, logged,
+# JSON 500 like everything else instead of an opaque crash.
+install_error_handling(app)
 
 # /health is unprefixed (infra/monitoring convention) — everything else lives under /api/v1
 app.include_router(health.router)

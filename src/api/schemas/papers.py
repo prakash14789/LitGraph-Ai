@@ -15,6 +15,13 @@ class PaperListItem(BaseModel):
     ingestion_status: str
     collection_id: uuid.UUID | None
     created_at: datetime
+    # Latest ExtractionJob for this paper, if any — lets the papers list show
+    # which pipeline stage a "processing" paper is actually in (and why a
+    # "failed" one failed) without a second per-paper request. None only for
+    # papers that predate ExtractionJob or somehow have no job row.
+    job_status: str | None = None
+    job_error: str | None = None
+    job_started_at: datetime | None = None
 
 
 class PaperEntity(BaseModel):
